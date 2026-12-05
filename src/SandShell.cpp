@@ -20,14 +20,14 @@ static int count_token(const std::string &buf, const std::string &tok)
     return cnt;
 }
 
-static void repl_main(const std::string &exePathRaw)
+static int repl_main(const std::string &exePathRaw)
 {
     Console::setColor(Console::Color::Yellow);
     std::cout << "SandScript ";
     Console::setColor(Console::Color::Green);
     std::cout << "Shell ";
     Console::setColor(Console::Color::Magenta);
-    std::cout << "3.1.3";
+    std::cout << "3.1.5";
     Console::setColor(Console::Color::BrightGreen);
     std::cout << "Release (enter exit/quit to exit | enter copyright to get license information | enter help to get help information)" << std::endl;
     Console::setColor(Console::Color::Reset);
@@ -67,7 +67,7 @@ static void repl_main(const std::string &exePathRaw)
 
         if (trim == "exit" || trim == "quit")
         {
-            return;
+            return 0;
         }
         if (trim == "copyright")
         {
@@ -112,6 +112,11 @@ static void repl_main(const std::string &exePathRaw)
                 std::cout << "=> " << ret.to_string() << "\n";
                 Console::setColor(Console::Color::Reset);
             }
+
+            if (interp.isExit)
+            {
+                return interp.exitCode;
+            }
         }
         catch (std::exception &e)
         {
@@ -133,6 +138,5 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     std::system("chcp 65001 > nul");
 #endif
-    repl_main(argv[0]);
-    return 0;
+    return repl_main(argv[0]);
 }

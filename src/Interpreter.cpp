@@ -196,6 +196,9 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
     if (frame.break_flag || frame.continue_flag)
         return RuntimeVal();
 
+    if (isExit)
+        return RuntimeVal();
+
     size_t ln = node->line;
     try
     {
@@ -2417,7 +2420,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 }
                 return RuntimeVal(BigDecimal("3.14159265358979323846264338327950288419716939937510"));
             }
-            if (node->val == "sqrt")
+            if (node->val == "csqrt")
             {
                 if (node->children.size() != 1)
                 {
@@ -2470,7 +2473,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 v.negative = false;
                 return RuntimeVal(std::move(v));
             }
-            if (node->val == "pow")
+            if (node->val == "cpow")
             {
                 if (node->children.size() != 2)
                 {
@@ -2497,7 +2500,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 double res = std::pow(base, exp);
                 return RuntimeVal(BigDecimal(std::to_string(res)));
             }
-            if (node->val == "cbrt")
+            if (node->val == "ccbrt")
             {
                 if (node->children.size() != 1)
                 {
@@ -2540,6 +2543,42 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     return RuntimeVal();
                 }
                 std::system(strptr->value.c_str());
+                return RuntimeVal();
+            }
+            if(node->val == "exit")
+            {
+                if (node->children.size() > 1)
+                {
+                    Console::setColor(Console::Color::Red);
+                    std::cerr << "[" << ln << "] Runtime error: exit() expects zero or one argument\n";
+                    Console::setColor(Console::Color::Reset);
+                    return RuntimeVal();
+                }
+                int exitCode = 0;
+                if (node->children.size() == 1)
+                {
+                    EvalFrame arg_frame = EvalFrame::make_expr_frame();
+                    auto arg = eval(node->children[0].get(), scope, arg_frame);
+                    auto *numPtr = arg.as_num();
+                    if (!numPtr)
+                    {
+                        Console::setColor(Console::Color::Red);
+                        std::cerr << "[" << ln << "] Runtime error: exit() argument must be number\n";
+                        Console::setColor(Console::Color::Reset);
+                        return RuntimeVal();
+                    }
+                    size_t code;
+                    if (!safe_to_size_t(numPtr->value, code))
+                    {
+                        Console::setColor(Console::Color::Red);
+                        std::cerr << "[" << ln << "] Runtime error: exit() invalid exit code\n";
+                        Console::setColor(Console::Color::Reset);
+                        return RuntimeVal();
+                    }
+                    exitCode = static_cast<int>(code);
+                }
+                this->isExit = true;
+                this->exitCode = exitCode;
                 return RuntimeVal();
             }
             RuntimeVal *functionValue = scope->get(node->val);

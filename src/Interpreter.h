@@ -84,6 +84,8 @@ struct EvalFrame
 
 struct Interpreter
 {
+    bool isExit;
+    int exitCode;
     Scope global;
     Console::Color colorMode;
     std::mutex workerTasksMutex;
@@ -111,6 +113,8 @@ struct Interpreter
     }
 #endif
     Interpreter(){
+        isExit = false;
+        exitCode = 0;
         colorMode = Console::Color::Reset;
     }
     ~Interpreter()

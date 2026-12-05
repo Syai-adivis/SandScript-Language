@@ -12,16 +12,16 @@ int main(int argc, char *argv[])
     if (argc != 2)
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "SandScript interpreter 3.1.3\n";
-        std::cout << "Usage: QSandi script.sand\n";
-        std::cout << "Example: QSandi test.sand\n";
+        std::cout << "SandScript interpreter 3.1.5\n";
+        std::cout << "Usage: qsandi script.sand\n";
+        std::cout << "Example: qsandi test.sand\n";
         Console::setColor(Console::Color::Reset);
         return 0;
     }
     if (std::string(argv[1]) == "--version")
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "3.1.3\n";
+        std::cout << "3.1.5\n";
         Console::setColor(Console::Color::Reset);
         return 0;
     }
@@ -279,9 +279,9 @@ limitations under the License.
     if (std::string(argv[1]) == "--help")
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "SandScript interpreter 3.1.3\n";
-        std::cout << "Usage: QSandi script.sand\n";
-        std::cout << "Example: QSandi test.sand\n";
+        std::cout << "SandScript interpreter 3.1.5\n";
+        std::cout << "Usage: qsandi script.sand\n";
+        std::cout << "Example: qsandi test.sand\n";
         std::string help = R"XXX(
 program        ::= { stmt } ;
 
@@ -452,5 +452,5 @@ non_ascii      ::= #x80 ... #xFFFF ;
     interp.runWidgets();
 #endif
     std::cout << std::flush;
-    return 0;
+    return interp.exitCode;
 }
