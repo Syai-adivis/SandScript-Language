@@ -1,4 +1,5 @@
 #include "Interpreter.h"
+#include <regex>
 
 #ifdef SAND_ENABLE_QT_WIDGETS
 std::unique_ptr<ASTNode> Interpreter::cloneWidgetExpr(const ASTNode *node)
@@ -6,6 +7,7 @@ std::unique_ptr<ASTNode> Interpreter::cloneWidgetExpr(const ASTNode *node)
     auto clone = std::make_unique<ASTNode>(node->kind);
     clone->val = node->val;
     clone->val2 = node->val2;
+    clone->val3 = node->val3;
     clone->line = node->line;
     clone->literal = node->literal.clone();
     for (const auto &child : node->children)
@@ -370,6 +372,10 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
             const auto *strlit = node->literal.as_str();
             return RuntimeVal(strlit->value);
         }
+        case ASTNode::LIT_REGEX:
+            return RuntimeVal(node->val);
+        case ASTNode::LIT_NULL:
+            return RuntimeVal();
         case ASTNode::VAR:
         {
             auto p = scope->get(node->val);
@@ -918,6 +924,21 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
 
             auto *lnum = lhs.as_num();
             auto *rnum = rhs.as_num();
+            if (node->val == "->")
+            {
+                auto *string = lhs.as_str();
+                auto *pattern = rhs.as_str();
+                if (!string || !pattern)
+                    throw std::runtime_error("regex matching requires a string and regex literal");
+                try
+                {
+                    return RuntimeVal(BigDecimal(std::regex_search(string->value, std::regex(pattern->value)) ? 1 : 0));
+                }
+                catch (const std::regex_error &error)
+                {
+                    throw std::runtime_error("invalid regex: " + std::string(error.what()));
+                }
+            }
             if (lnum && rnum)
             {
                 auto &lv = lnum->value;
@@ -930,6 +951,8 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     return RuntimeVal(lv * rv);
                 if (node->val == "/")
                     return RuntimeVal(lv / rv);
+                if (node->val == "^")
+                    return RuntimeVal(lv.pow(rv));
                 if (node->val == "==")
                     return RuntimeVal(lv == rv ? BigDecimal(1) : BigDecimal(0));
                 if (node->val == "!=")
@@ -2420,7 +2443,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 }
                 return RuntimeVal(BigDecimal("3.14159265358979323846264338327950288419716939937510"));
             }
-            if (node->val == "csqrt")
+            if (node->val == "csqrt" || node->val == "sqrt")
             {
                 if (node->children.size() != 1)
                 {
@@ -2446,9 +2469,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     Console::setColor(Console::Color::Reset);
                     return RuntimeVal();
                 }
-                double d = std::stod(numptr->value.to_string());
-                double res = std::sqrt(d);
-                return RuntimeVal(BigDecimal(std::to_string(res)));
+                return RuntimeVal(numptr->value.sqrt());
             }
             if (node->val == "abs")
             {
@@ -2473,7 +2494,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 v.negative = false;
                 return RuntimeVal(std::move(v));
             }
-            if (node->val == "cpow")
+            if (node->val == "cpow" || node->val == "pow")
             {
                 if (node->children.size() != 2)
                 {
@@ -2495,12 +2516,9 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     Console::setColor(Console::Color::Reset);
                     return RuntimeVal();
                 }
-                double base = std::stod(base_ptr->value.to_string());
-                double exp = std::stod(exp_ptr->value.to_string());
-                double res = std::pow(base, exp);
-                return RuntimeVal(BigDecimal(std::to_string(res)));
+                return RuntimeVal(base_ptr->value.pow(exp_ptr->value));
             }
-            if (node->val == "ccbrt")
+            if (node->val == "ccbrt" || node->val == "cbrt")
             {
                 if (node->children.size() != 1)
                 {
@@ -2519,9 +2537,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     Console::setColor(Console::Color::Reset);
                     return RuntimeVal();
                 }
-                double d = std::stod(numptr->value.to_string());
-                double res = std::cbrt(d);
-                return RuntimeVal(BigDecimal(std::to_string(res)));
+                return RuntimeVal(numptr->value.cbrt());
             }
             if (node->val == "system")
             {
@@ -2707,8 +2723,13 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
         }
         case ASTNode::RETURN:
         {
-            EvalFrame expr_frame = EvalFrame::make_expr_frame();
-            frame.ret_val = eval(node->children[0].get(), scope, expr_frame);
+            if (node->children.empty())
+                frame.ret_val = RuntimeVal();
+            else
+            {
+                EvalFrame expr_frame = EvalFrame::make_expr_frame();
+                frame.ret_val = eval(node->children[0].get(), scope, expr_frame);
+            }
             frame.has_return = true;
             return frame.ret_val.clone();
         }

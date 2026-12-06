@@ -1,4 +1,445 @@
 #include "analyzer.h"
+#include <regex>
+
+namespace
+{
+using StaticTypeEnv = std::unordered_map<std::string, std::string>;
+
+struct StaticFunctionSignature
+{
+    std::vector<std::string> parameters;
+    std::string returnType;
+    size_t requiredParameters = 0;
+    bool variadic = false;
+};
+
+using StaticFunctionTable = std::unordered_map<std::string, StaticFunctionSignature>;
+
+void checkStaticFunction(const ASTNode &function, const StaticFunctionTable &functions);
+
+std::string normalizeStaticType(const std::string &type, size_t line)
+{
+    if (type.empty() || type == "dyna" || type == "dynamic")
+        return "dyna";
+    if (type == "number" || type == "num" )
+        return "number";
+    if (type == "string" || type == "str")
+        return "string";
+    if (type == "bool" || type == "boolean")
+        return "number";
+    if (type == "array" || type == "dict" || type == "range" ||
+        type == "function" || type == "object" || type == "task" ||
+        type == "regex" || type == "unit")
+        return type;
+    throw std::runtime_error("[" + std::to_string(line) +
+                             "] static type error: unknown type '" + type + "'");
+}
+
+void requireStaticType(const std::string &actual, const std::string &expected,
+                       size_t line, const std::string &context)
+{
+    if (actual.empty() || expected.empty() || expected == "dyna" || actual == "dyna")
+        return;
+    if (actual != expected)
+        throw std::runtime_error("[" + std::to_string(line) + "] static type error: " +
+                                 context + " expects " + expected + ", got " + actual);
+}
+
+std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
+                                  const StaticFunctionTable &functions)
+{
+    if (!node)
+        return {};
+    switch (node->kind)
+    {
+    case ASTNode::LIT_NUM:
+        return "number";
+    case ASTNode::LIT_STR:
+        return "string";
+    case ASTNode::LIT_REGEX:
+        try
+        {
+            std::regex validated(node->val);
+            (void)validated;
+        }
+        catch (const std::regex_error &error)
+        {
+            throw std::runtime_error("[" + std::to_string(node->line) +
+                                     "] static type error: invalid regex literal: " + error.what());
+        }
+        return "regex";
+    case ASTNode::LIT_NULL:
+        return "unit";
+    case ASTNode::VAR:
+    {
+        const auto it = env.find(node->val);
+        return it == env.end() ? std::string() : it->second;
+    }
+    case ASTNode::ARRAY_LIT:
+        for (const auto &child : node->children)
+            inferStaticExpression(child.get(), env, functions);
+        return "array";
+    case ASTNode::DICT_LIT:
+        for (const auto &child : node->children)
+            inferStaticExpression(child.get(), env, functions);
+        return "dict";
+    case ASTNode::RANGE:
+        for (const auto &child : node->children)
+            requireStaticType(inferStaticExpression(child.get(), env, functions), "number",
+                              node->line, "range bounds");
+        return "range";
+    case ASTNode::LAMBDA_EXPR:
+        checkStaticFunction(*node, functions);
+        return "function";
+    case ASTNode::NEW_OBJ:
+        for (const auto &child : node->children)
+            inferStaticExpression(child.get(), env, functions);
+        return "object";
+    case ASTNode::UNARY:
+    {
+        const std::string operand = inferStaticExpression(node->children[0].get(), env, functions);
+        requireStaticType(operand, node->val == "!" || node->val == "not" ? "number" : "number",
+                          node->line, "unary operator");
+        return "number";
+    }
+    case ASTNode::BINARY:
+    {
+        const std::string left = inferStaticExpression(node->children[0].get(), env, functions);
+        const std::string right = inferStaticExpression(node->children[1].get(), env, functions);
+        if (node->val == "->")
+        {
+            requireStaticType(left, "string", node->line, "regex match left operand");
+            requireStaticType(right, "regex", node->line, "regex match right operand");
+            return "number";
+        }
+        if (node->val == "+" && left == "string" && right == "string")
+            return "string";
+        if (node->val == "+" || node->val == "-" || node->val == "*" ||
+            node->val == "/" || node->val == "^")
+        {
+            requireStaticType(left, "number", node->line, "arithmetic operand");
+            requireStaticType(right, "number", node->line, "arithmetic operand");
+            return "number";
+        }
+        if (node->val == "&&" || node->val == "and" || node->val == "||" || node->val == "or")
+        {
+            requireStaticType(left, "number", node->line, "logical operand");
+            requireStaticType(right, "number", node->line, "logical operand");
+            return "number";
+        }
+        if (node->val == "==" || node->val == "!=")
+        {
+            if (!left.empty() && !right.empty() && left != right)
+                throw std::runtime_error("[" + std::to_string(node->line) +
+                                         "] static type error: comparison types do not match");
+            return "number";
+        }
+        if (node->val == "<" || node->val == ">" || node->val == "<=" || node->val == ">=")
+        {
+            requireStaticType(left, "number", node->line, "comparison operand");
+            requireStaticType(right, "number", node->line, "comparison operand");
+            return "number";
+        }
+        return {};
+    }
+    case ASTNode::CALL:
+    {
+        for (const auto &child : node->children)
+            inferStaticExpression(child.get(), env, functions);
+        auto signature = functions.find(node->val);
+        if (signature != functions.end())
+        {
+            const size_t supplied = node->children.size();
+            if (supplied < signature->second.requiredParameters ||
+                (!signature->second.variadic && supplied > signature->second.parameters.size()))
+                throw std::runtime_error("[" + std::to_string(node->line) +
+                                         "] static type error: function '" + node->val +
+                                         "' called with wrong number of arguments");
+            for (size_t i = 0; i < supplied && i < signature->second.parameters.size(); ++i)
+                requireStaticType(inferStaticExpression(node->children[i].get(), env, functions),
+                                  signature->second.parameters[i], node->line,
+                                  "argument " + std::to_string(i + 1) + " to '" + node->val + "'");
+            return signature->second.returnType;
+        }
+        if (node->val == "sqrt" || node->val == "csqrt" || node->val == "cbrt" ||
+            node->val == "ccbrt" || node->val == "abs" || node->val == "pow" ||
+            node->val == "cpow" || node->val == "pi")
+        {
+            const size_t expected = node->val == "pi" ? 0 :
+                                    (node->val == "pow" || node->val == "cpow" ? 2 : 1);
+            if (node->children.size() != expected)
+                throw std::runtime_error("[" + std::to_string(node->line) +
+                                         "] static type error: wrong number of arguments to '" +
+                                         node->val + "'");
+            for (const auto &child : node->children)
+                requireStaticType(inferStaticExpression(child.get(), env, functions), "number",
+                                  node->line, "argument to '" + node->val + "'");
+            return "number";
+        }
+        if (node->val == "len")
+            return "number";
+        if (node->val == "input" || node->val == "openFileDialog" ||
+            node->val == "saveFileDialog" || node->val == "inputDialog")
+            return "string";
+        if (node->val == "confirmDialog" || node->val == "worker_done" ||
+            node->val == "worker_cancelled")
+            return "number";
+        return {};
+    }
+    case ASTNode::INDEX:
+        if (!node->children.empty())
+            inferStaticExpression(node->children[0].get(), env, functions);
+        return {};
+    case ASTNode::MEMBER_ACCESS:
+        if (!node->children.empty())
+            inferStaticExpression(node->children[0].get(), env, functions);
+        return {};
+    case ASTNode::MEMBER_CALL:
+        for (const auto &child : node->children)
+            inferStaticExpression(child.get(), env, functions);
+        return {};
+    default:
+        for (const auto &child : node->children)
+            inferStaticExpression(child.get(), env, functions);
+        return {};
+    }
+}
+
+void checkStaticFunction(const ASTNode &function, const StaticFunctionTable &functions)
+{
+    if (function.children.empty())
+        return;
+    const ASTNode *body = function.children.back().get();
+    StaticTypeEnv local;
+    for (size_t i = 0; i + 1 < function.children.size(); ++i)
+    {
+        const ASTNode *parameter = function.children[i].get();
+        if (!parameter || parameter->children.empty())
+            continue;
+        const std::string parameterName = parameter->children[0]->val;
+        const std::string type = normalizeStaticType(parameter->val2, parameter->line);
+        if (type != "dyna")
+            local[parameterName] = type;
+        if (parameter->children.size() > 1)
+            requireStaticType(inferStaticExpression(parameter->children[1].get(), local, functions),
+                              type, parameter->line, "default value for parameter '" + parameterName + "'");
+    }
+
+    const std::string returnType = normalizeStaticType(function.val3, function.line);
+    std::function<void(const ASTNode &, StaticTypeEnv &)> visit;
+    visit = [&](const ASTNode &node, StaticTypeEnv &env)
+    {
+        switch (node.kind)
+        {
+        case ASTNode::PROGRAM:
+            for (const auto &child : node.children)
+                if (child)
+                    visit(*child, env);
+            break;
+        case ASTNode::ASSIGN:
+            if (node.val == "_expr")
+            {
+                if (!node.children.empty())
+                    inferStaticExpression(node.children[0].get(), env, functions);
+                break;
+            }
+            if (node.children.empty())
+                break;
+            {
+                const std::string actual =
+                    inferStaticExpression(node.children[0].get(), env, functions);
+                const auto existing = env.find(node.val);
+                const std::string expected = !node.val2.empty()
+                                                 ? normalizeStaticType(node.val2, node.line)
+                                                 : (existing == env.end() ? std::string() : existing->second);
+                if (!expected.empty() && expected != "dyna")
+                {
+                    requireStaticType(actual, expected, node.line,
+                                      "assignment to '" + node.val + "'");
+                    env[node.val] = expected;
+                }
+                else if (node.val2 == "dyna")
+                    env.erase(node.val);
+            }
+            break;
+        case ASTNode::RETURN:
+            if (!node.children.empty())
+                requireStaticType(inferStaticExpression(node.children[0].get(), env, functions),
+                                  returnType, node.line, "return value");
+            else
+                requireStaticType("unit", returnType, node.line, "return value");
+            break;
+        case ASTNode::IF:
+            if (!node.children.empty())
+                requireStaticType(inferStaticExpression(node.children[0].get(), env, functions),
+                                  "number", node.line, "if condition");
+            for (size_t i = 1; i < node.children.size(); ++i)
+                if (node.children[i])
+                {
+                    StaticTypeEnv branchEnv = env;
+                    visit(*node.children[i], branchEnv);
+                }
+            break;
+        case ASTNode::WHILE:
+            if (!node.children.empty())
+                requireStaticType(inferStaticExpression(node.children[0].get(), env, functions),
+                                  "number", node.line, "while condition");
+            if (node.children.size() > 1 && node.children[1])
+                visit(*node.children[1], env);
+            break;
+        case ASTNode::FOR_IN:
+            if (!node.children.empty())
+                inferStaticExpression(node.children[0].get(), env, functions);
+            if (node.children.size() > 1 && node.children[1])
+                visit(*node.children[1], env);
+            break;
+        case ASTNode::FUNC_DEF:
+            checkStaticFunction(node, functions);
+            break;
+        case ASTNode::CLASS_DEF:
+        case ASTNode::NAMESPACE_DEF:
+        case ASTNode::WIDGET_DECL:
+            for (const auto &child : node.children)
+                if (child)
+                {
+                    if (child->kind == ASTNode::FUNC_DEF)
+                        checkStaticFunction(*child, functions);
+                    else
+                    {
+                        StaticTypeEnv nestedEnv = env;
+                        visit(*child, nestedEnv);
+                    }
+                }
+            break;
+        case ASTNode::WIDGET_PROP:
+            if (!node.children.empty())
+                inferStaticExpression(node.children[0].get(), env, functions);
+            break;
+        default:
+            inferStaticExpression(&node, env, functions);
+            break;
+        }
+    };
+    visit(*body, local);
+}
+}
+
+void validate_static_types(const ASTNode &program)
+{
+    StaticFunctionTable functions;
+    std::function<void(const ASTNode &)> collect;
+    collect = [&](const ASTNode &node)
+    {
+        if (node.kind == ASTNode::FUNC_DEF)
+        {
+            StaticFunctionSignature signature;
+            for (size_t i = 0; i + 1 < node.children.size(); ++i)
+            {
+                const ASTNode *parameter = node.children[i].get();
+                if (!parameter)
+                    continue;
+                const std::string parameterName = parameter->children.empty()
+                                                      ? std::string()
+                                                      : parameter->children[0]->val;
+                signature.parameters.push_back(parameterName.rfind("...", 0) == 0
+                                                   ? "dyna"
+                                                   : normalizeStaticType(parameter->val2, parameter->line));
+                if (parameterName.rfind("...", 0) == 0)
+                    signature.variadic = true;
+                else if (parameter->children.size() < 2)
+                    ++signature.requiredParameters;
+            }
+            signature.returnType = normalizeStaticType(node.val3, node.line);
+            functions[node.val] = std::move(signature);
+        }
+        for (const auto &child : node.children)
+            if (child)
+                collect(*child);
+    };
+    collect(program);
+
+    StaticTypeEnv globals;
+    std::function<void(const ASTNode &, StaticTypeEnv &)> visit;
+    visit = [&](const ASTNode &node, StaticTypeEnv &env)
+    {
+        if (node.kind == ASTNode::PROGRAM)
+        {
+            for (const auto &child : node.children)
+                if (child)
+                    visit(*child, env);
+            return;
+        }
+        if (node.kind == ASTNode::FUNC_DEF)
+        {
+            checkStaticFunction(node, functions);
+            return;
+        }
+        if (node.kind == ASTNode::CLASS_DEF || node.kind == ASTNode::NAMESPACE_DEF)
+        {
+            for (const auto &child : node.children)
+                if (child)
+                {
+                    if (child->kind == ASTNode::FUNC_DEF)
+                        checkStaticFunction(*child, functions);
+                    else
+                    {
+                        StaticTypeEnv nestedEnv = env;
+                        visit(*child, nestedEnv);
+                    }
+                }
+            return;
+        }
+        if (node.kind == ASTNode::ASSIGN && node.val != "_expr" && !node.children.empty())
+        {
+            const std::string actual =
+                inferStaticExpression(node.children[0].get(), env, functions);
+            const auto existing = env.find(node.val);
+            const std::string expected = !node.val2.empty()
+                                             ? normalizeStaticType(node.val2, node.line)
+                                             : (existing == env.end() ? std::string() : existing->second);
+            if (!expected.empty() && expected != "dyna")
+            {
+                requireStaticType(actual, expected, node.line, "assignment to '" + node.val + "'");
+                env[node.val] = expected;
+            }
+            else if (node.val2 == "dyna")
+                env.erase(node.val);
+            return;
+        }
+        if (node.kind == ASTNode::IF || node.kind == ASTNode::WHILE)
+        {
+            if (!node.children.empty())
+                requireStaticType(inferStaticExpression(node.children[0].get(), env, functions),
+                                  "number", node.line, "condition");
+            for (size_t i = 1; i < node.children.size(); ++i)
+                if (node.children[i])
+                {
+                    StaticTypeEnv branchEnv = env;
+                    visit(*node.children[i], branchEnv);
+                }
+            return;
+        }
+        if (node.kind == ASTNode::FOR_IN)
+        {
+            if (!node.children.empty())
+                inferStaticExpression(node.children[0].get(), env, functions);
+            if (node.children.size() > 1 && node.children[1])
+            {
+                StaticTypeEnv loopEnv = env;
+                loopEnv[node.val] = "number";
+                visit(*node.children[1], loopEnv);
+            }
+            return;
+        }
+        if (node.kind == ASTNode::WIDGET_PROP && !node.children.empty())
+        {
+            inferStaticExpression(node.children[0].get(), env, functions);
+            return;
+        }
+        inferStaticExpression(&node, env, functions);
+    };
+    visit(program, globals);
+}
 
 std::unique_ptr<ASTNode> Parser::parse_program()
 {
@@ -151,7 +592,9 @@ std::unique_ptr<ASTNode> Parser::parse_stmt()
         next_tok();
         auto n = std::make_unique<ASTNode>(ASTNode::RETURN);
         n->line = ln;
-        n->children.push_back(parse_expr());
+        if (tok.type != SEMI && tok.type != T_END && tok.type != RBRACE &&
+            tok.type != T_EOF && tok.line == ln)
+            n->children.push_back(parse_expr());
         expect(SEMI);
         return n;
     }
@@ -214,6 +657,24 @@ std::unique_ptr<ASTNode> Parser::parse_stmt()
             next_tok();
             auto n = std::make_unique<ASTNode>(ASTNode::ASSIGN);
             n->val = name;
+            n->line = l;
+            n->children.push_back(parse_expr());
+            expect(SEMI);
+            return n;
+        }
+        if (tok.type == COLON)
+        {
+            next_tok();
+            if (tok.type != IDENT)
+                throw std::runtime_error("expected type name after ':'");
+            const std::string typeName = tok.val;
+            next_tok();
+            if (tok.type != ASSIGN)
+                throw std::runtime_error("typed variable declaration requires an initializer");
+            next_tok();
+            auto n = std::make_unique<ASTNode>(ASTNode::ASSIGN);
+            n->val = name;
+            n->val2 = typeName;
             n->line = l;
             n->children.push_back(parse_expr());
             expect(SEMI);
@@ -393,6 +854,14 @@ std::unique_ptr<ASTNode> Parser::parse_forward_decl()
             var->val = tok.val;
             pd->children.push_back(std::move(var));
             next_tok();
+            if (tok.type == COLON)
+            {
+                next_tok();
+                if (tok.type != IDENT)
+                    throw std::runtime_error("expected parameter type after ':'");
+                pd->val2 = tok.val;
+                next_tok();
+            }
             if (tok.type == ASSIGN)
             {
                 next_tok();
@@ -403,10 +872,20 @@ std::unique_ptr<ASTNode> Parser::parse_forward_decl()
                 next_tok();
         }
         expect(RPAREN);
+        std::string returnType;
+        if (tok.type == COLON)
+        {
+            next_tok();
+            if (tok.type != IDENT)
+                throw std::runtime_error("expected return type after ':'");
+            returnType = tok.val;
+            next_tok();
+        }
         if (tok.type == SEMI)
             next_tok();
         auto node = std::make_unique<ASTNode>(ASTNode::FORWARD_DECL);
         node->val = "func:" + name;
+        node->val2 = returnType;
         node->line = ln;
         for (auto &param : params)
             node->children.push_back(std::move(param));
@@ -758,6 +1237,14 @@ std::unique_ptr<ASTNode> Parser::parse_lambda()
         auto v = std::make_unique<ASTNode>(ASTNode::VAR);
         v->val = pname;
         pd->children.push_back(std::move(v));
+        if (tok.type == COLON)
+        {
+            next_tok();
+            if (tok.type != IDENT)
+                throw std::runtime_error("expected parameter type after ':'");
+            pd->val2 = tok.val;
+            next_tok();
+        }
         if (tok.type == ASSIGN)
         {
             next_tok();
@@ -769,6 +1256,15 @@ std::unique_ptr<ASTNode> Parser::parse_lambda()
             next_tok();
     }
     expect(RPAREN);
+    std::string returnType;
+    if (tok.type == COLON)
+    {
+        next_tok();
+        if (tok.type != IDENT)
+            throw std::runtime_error("expected return type after ':'");
+        returnType = tok.val;
+        next_tok();
+    }
     auto block = parse_block();
     auto check_no_nested_func = [&](auto &&self, ASTNode *node) -> bool
     {
@@ -792,6 +1288,7 @@ std::unique_ptr<ASTNode> Parser::parse_lambda()
     }
     auto node = std::make_unique<ASTNode>(ASTNode::LAMBDA_EXPR);
     node->line = ln;
+    node->val3 = returnType;
     for (auto &pn : paramNodes)
     {
         node->children.push_back(std::move(pn));
@@ -885,6 +1382,14 @@ std::unique_ptr<ASTNode> Parser::parse_func(bool is_worker)
         varNode->val = pname;
         pd->children.push_back(std::move(varNode));
 
+        if (tok.type == COLON)
+        {
+            next_tok();
+            if (tok.type != IDENT)
+                throw std::runtime_error("expected parameter type after ':'");
+            pd->val2 = tok.val;
+            next_tok();
+        }
         if (tok.type == ASSIGN)
         {
             next_tok();
@@ -896,10 +1401,20 @@ std::unique_ptr<ASTNode> Parser::parse_func(bool is_worker)
             next_tok();
     }
     expect(RPAREN);
+    std::string returnType;
+    if (tok.type == COLON)
+    {
+        next_tok();
+        if (tok.type != IDENT)
+            throw std::runtime_error("expected return type after ':'");
+        returnType = tok.val;
+        next_tok();
+    }
     auto body = parse_block();
     auto node = std::make_unique<ASTNode>(ASTNode::FUNC_DEF);
     node->val = name;
     node->val2 = is_worker ? "worker" : "";
+    node->val3 = returnType;
     node->line = ln;
     for (auto &pn : paramNodes)
     {
@@ -993,7 +1508,8 @@ std::unique_ptr<ASTNode> Parser::parse_compare()
     for (;;)
     {
         SandTokenType op = tok.type;
-        if (op != EQ && op != NEQ && op != LT && op != GT && op != LE && op != GE)
+        if (op != EQ && op != NEQ && op != LT && op != GT && op != LE && op != GE &&
+            op != ARROW)
             break;
         std::string opstr = tok.val;
         next_tok();
@@ -1044,7 +1560,6 @@ std::unique_ptr<ASTNode> Parser::parse_unary()
 {
     if (tok.type == MINUS || tok.type == BANG)
     {
-        SandTokenType op = tok.type;
         size_t ln = tok.line;
         std::string opstr = tok.val;
         next_tok();
@@ -1054,7 +1569,21 @@ std::unique_ptr<ASTNode> Parser::parse_unary()
         n->children.push_back(parse_unary());
         return n;
     }
-    return parse_primary();
+    return parse_power();
+}
+std::unique_ptr<ASTNode> Parser::parse_power()
+{
+    auto lhs = parse_primary();
+    if (tok.type != CARET)
+        return lhs;
+    const size_t ln = tok.line;
+    next_tok();
+    auto power = std::make_unique<ASTNode>(ASTNode::BINARY);
+    power->val = "^";
+    power->line = ln;
+    power->children.push_back(std::move(lhs));
+    power->children.push_back(parse_unary());
+    return power;
 }
 std::unique_ptr<ASTNode> Parser::parse_primary()
 {
@@ -1075,6 +1604,21 @@ std::unique_ptr<ASTNode> Parser::parse_primary()
         next_tok();
         auto n = std::make_unique<ASTNode>(ASTNode::LIT_STR);
         n->literal = RuntimeVal(std::string(t.val));
+        n->line = ln;
+        return n;
+    }
+    case REGEX:
+    {
+        next_tok();
+        auto n = std::make_unique<ASTNode>(ASTNode::LIT_REGEX);
+        n->val = t.val;
+        n->line = ln;
+        return n;
+    }
+    case T_NULL:
+    {
+        next_tok();
+        auto n = std::make_unique<ASTNode>(ASTNode::LIT_NULL);
         n->line = ln;
         return n;
     }
@@ -1315,5 +1859,7 @@ std::unique_ptr<ASTNode> parse_source(const std::string &src)
     Parser p;
     p.lex.src = src;
     p.next_tok();
-    return p.parse_program();
+    auto program = p.parse_program();
+    validate_static_types(*program);
+    return program;
 }

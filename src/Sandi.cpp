@@ -12,7 +12,7 @@ int main(int argc, char *argv[])
     if (argc != 2)
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "SandScript interpreter 3.1.5\n";
+        std::cout << "SandScript interpreter 3.2.0\n";
         std::cout << "Usage: qsandi script.sand\n";
         std::cout << "Example: qsandi test.sand\n";
         Console::setColor(Console::Color::Reset);
@@ -21,7 +21,7 @@ int main(int argc, char *argv[])
     if (std::string(argv[1]) == "--version")
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "3.1.5\n";
+        std::cout << "3.2.0\n";
         Console::setColor(Console::Color::Reset);
         return 0;
     }
@@ -279,7 +279,7 @@ limitations under the License.
     if (std::string(argv[1]) == "--help")
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "SandScript interpreter 3.1.5\n";
+        std::cout << "SandScript interpreter 3.2.0\n";
         std::cout << "Usage: qsandi script.sand\n";
         std::cout << "Example: qsandi test.sand\n";
         std::string help = R"XXX(
@@ -323,10 +323,10 @@ emit_stmt      ::= "emit" IDENT ";" ;
 while_stmt     ::= "while" "(" expr ")" block ;
 for_in_stmt    ::= "for" IDENT "in" expr block ;
 
-func_def_stmt  ::= ["declare"] "func" IDENT "(" param_list ")" [block] ;
-worker_func_def_stmt ::= "worker" "func" IDENT "(" param_list ")" block ;
+func_def_stmt  ::= ["declare"] "func" IDENT "(" param_list ")" [ ":" IDENT ] [block] ;
+worker_func_def_stmt ::= "worker" "func" IDENT "(" param_list ")" [ ":" IDENT ] block ;
 param_list     ::= [ param ( "," param )* ] ;
-param          ::= IDENT | "..." IDENT ;
+param          ::= IDENT [ ":" IDENT ] [ "=" expr ] | "..." IDENT ;
 
 widget_stmt    ::= "widget" IDENT widget_block ;
 widget_block   ::= "begin" { widget_member } "end"
@@ -341,11 +341,11 @@ class_member   ::= [ "static" ] "func" IDENT "(" param_list ")" block ;
 import_stmt    ::= "from" STR "import" [ ";" | import_names [ ";" ] ] ;
 import_names   ::= "{" [ IDENT ( "," IDENT )* ] "}"
                  | "begin" [ IDENT ( "," IDENT )* ] "end" ;
-return_stmt    ::= "return" expr ";" ;
+return_stmt    ::= "return" [ expr ] ";" ;
 break_stmt     ::= "break" ";" ;
 continue_stmt  ::= "continue" ";" ;
 
-assign_stmt        ::= IDENT "=" expr ";" ;
+assign_stmt        ::= IDENT [ ":" IDENT ] "=" expr ";" ;
 compound_assign_stmt ::= lvalue_compound op_compound expr ";" ;
 incdec_stmt        ::= lvalue_incdec ( "++" | "--" ) ";" ;
 index_assign_stmt  ::= IDENT "[" expr "]" "=" expr ";" ;
@@ -363,13 +363,16 @@ expr           ::= logic_or ;
 logic_or       ::= logic_and { "||"|"or" logic_and } ;
 logic_and      ::= range_expr { "&&"|"and" range_expr } ;
 range_expr     ::= compare [ "..." compare ] ;
-compare        ::= add { ( "==" | "!=" | "<" | ">" | "<=" | ">=" ) add } ;
+compare        ::= add { ( "==" | "!=" | "<" | ">" | "<=" | ">=" | "->" ) add } ;
 add            ::= mul { ( "+" | "-" ) mul } ;
 mul            ::= unary { ( "*" | "/" ) unary } ;
-unary          ::= ( "-" | "!"|"not" ) unary | primary ;
+unary          ::= ( "-" | "!"|"not" ) unary | power ;
+power          ::= primary [ "^" unary ] ;
 
 primary        ::= NUM
                  | STR
+             | REGEX
+             | "null"
                  | "(" expr ")"
                  | array_lit
                  | dict_lit
@@ -391,12 +394,16 @@ postfix        ::= "(" [ expr ( "," expr )* ] ")"       (* call *)
 IDENT          ::= ( letter | "_" ) { letter | digit | "_" | non_ascii } ;
 NUM            ::= digit+ [ "." digit+ ] ;
 STR            ::= '"' { str_char } '"' ;
+REGEX          ::= "@" { regex_char } "@" ;
 str_char       ::= ( any except '"' ) | escape_seq ;
-escape_seq     ::= "\\" ( "n" | "\\" | '"' | any ) ;
+escape_seq     ::= "\\" ( "n" | "r" | "t" | "a" | "u<hex>" | "\\" | '"' | any ) ;
 
 letter         ::= "a"..."z" | "A"..."Z" ;
 digit          ::= "0"..."9" ;
 non_ascii      ::= #x80 ... #xFFFF ;
+type_name      ::= "number" | "string" | "array" | "dict" | "range" | "function" | "object" | "task" | "regex" | "unit" | "dyna" ;
+regex_match    ::= STR "->" REGEX ;  (* yields numeric 1 on match, otherwise 0 *)
+numeric        ::= sqrt(NUM) | cbrt(NUM) | pow(NUM, NUM) | NUM "^" NUM ;
 
 (* Keywords: if,else,while,for,in,func,worker,return,break,continue,output,input,range,from,import,class,static,new,super,begin,end,and,or,not,widget,property,slot *)
 (* Operators: ++,--,+=,-=,*=,/=,+,-,*,/,==,!=,<,>,<=,>=,&&,||,!,=,.,... *)
@@ -425,7 +432,18 @@ non_ascii      ::= #x80 ... #xFFFF ;
     fs::path exePath = fs::absolute(argv[0]);
     std::string src = preprocess_source(rsrc, exePath);
 
-    auto ast = parse_source(src);
+    std::unique_ptr<ASTNode> ast;
+    try
+    {
+        ast = parse_source(src);
+    }
+    catch (const std::exception &error)
+    {
+        Console::setColor(Console::Color::Red);
+        std::cerr << "Static analysis error: " << error.what() << "\n";
+        Console::setColor(Console::Color::Reset);
+        return 1;
+    }
     Interpreter interp;
     EvalFrame top_frame;
     for (int i = 2; i < argc; ++i)

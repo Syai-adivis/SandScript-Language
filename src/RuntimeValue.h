@@ -17,6 +17,9 @@ struct BigDecimal
     BigDecimal operator-(const BigDecimal &other) const;
     BigDecimal operator*(const BigDecimal &other) const;
     BigDecimal operator/(const BigDecimal &other) const;
+    BigDecimal sqrt() const;
+    BigDecimal cbrt() const;
+    BigDecimal pow(const BigDecimal &exponent) const;
     bool operator==(const BigDecimal &o) const { return compare(o) == 0; }
     bool operator!=(const BigDecimal &o) const { return compare(o) != 0; }
     bool operator<(const BigDecimal &o) const { return compare(o) < 0; }
@@ -72,7 +75,7 @@ enum class RtKind
     DICT,
     FUNCTION,
     TASK,
-    NIL,
+    NULL_VALUE,
     CLASS_META,
     OBJECT
 };
@@ -174,9 +177,9 @@ struct FuncValue : RuntimeValueBase
     std::string to_string() const override;
     std::unique_ptr<RuntimeValueBase> clone() const override;
 };
-struct NilValue : RuntimeValueBase
+struct NullValue : RuntimeValueBase
 {
-    NilValue();
+    NullValue();
     std::string to_string() const override;
     std::unique_ptr<RuntimeValueBase> clone() const override;
 };
@@ -219,7 +222,7 @@ struct RuntimeVal
     RuntimeVal &operator=(RuntimeVal &&) noexcept = default;
     RuntimeVal &operator=(const RuntimeVal &) = delete;
 
-    RtKind type() const { return ptr ? ptr->kind : RtKind::NIL; }
+    RtKind type() const { return ptr ? ptr->kind : RtKind::NULL_VALUE; }
     std::string to_string() const;
     RuntimeVal clone() const;
 

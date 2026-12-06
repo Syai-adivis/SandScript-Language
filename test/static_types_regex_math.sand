@@ -1,0 +1,25 @@
+func doubleValue(value: number): number {
+    return value * 2
+}
+
+func empty(): unit {
+    return
+}
+
+count: number = doubleValue(21)
+message: string = "item-42"
+pattern: regex = @\d+@
+dynamicValue: dyna = "unrestricted"
+dynamicValue = 7
+nothing: unit = null
+
+outputLine(count)
+outputLine(message -> pattern)
+outputLine(dynamicValue)
+outputLine(nothing)
+outputLine(empty())
+outputLine(2 / 1.5)
+outputLine(sqrt(2))
+outputLine(cbrt(-8))
+outputLine(2 ^ 0.5)
+outputLine(len("A\r\t\a\u<4E2D>"))

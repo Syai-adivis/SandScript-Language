@@ -257,12 +257,16 @@ BigDecimal BigDecimal::operator/(const BigDecimal &other) const
     b.negative = false;
     std::string num = a.integer + a.fractional;
     std::string den = b.integer + b.fractional;
-    int norm_shift = BD_DIV_PRECISION + (int)b.fractional.size();
-    num.append(norm_shift, '0');
+    const int scale = BD_DIV_PRECISION + static_cast<int>(b.fractional.size()) -
+                      static_cast<int>(a.fractional.size());
+    if (scale >= 0)
+        num.append(scale, '0');
+    else
+        den.append(-scale, '0');
     std::string q, r;
     div_raw(num, den, q, r);
     BigDecimal res;
-    int dot_pos = (int)q.size() - norm_shift;
+    int dot_pos = static_cast<int>(q.size()) - BD_DIV_PRECISION;
     if (dot_pos <= 0)
     {
         res.integer = "0";
@@ -277,6 +281,234 @@ BigDecimal BigDecimal::operator/(const BigDecimal &other) const
     res.normalize();
     return res;
 }
+
+namespace
+{
+BigDecimal decimalPowerOfTen(int exponent)
+{
+    if (exponent >= 0)
+        return BigDecimal("1" + std::string(static_cast<size_t>(exponent), '0'));
+    return BigDecimal("0." + std::string(static_cast<size_t>(-exponent - 1), '0') + "1");
+}
+
+int decimalOrderOfMagnitude(const BigDecimal &value)
+{
+    if (value.integer != "0")
+        return static_cast<int>(value.integer.size()) - 1;
+    const size_t first = value.fractional.find_first_not_of('0');
+    if (first == std::string::npos)
+        return 0;
+    return -static_cast<int>(first) - 1;
+}
+
+int floorDivide(int value, int divisor)
+{
+    int result = value / divisor;
+    if (value < 0 && value % divisor != 0)
+        --result;
+    return result;
+}
+
+BigDecimal decimalDistance(const BigDecimal &left, const BigDecimal &right)
+{
+    const size_t scale = std::max(left.fractional.size(), right.fractional.size());
+    std::string leftDigits = left.integer + left.fractional;
+    std::string rightDigits = right.integer + right.fractional;
+    leftDigits.resize(left.integer.size() + scale, '0');
+    rightDigits.resize(right.integer.size() + scale, '0');
+    const std::string difference = cmp_raw(leftDigits, rightDigits) >= 0
+                                       ? sub_str(leftDigits, rightDigits)
+                                       : sub_str(rightDigits, leftDigits);
+    if (scale == 0)
+        return BigDecimal(difference);
+    std::string scaled = difference;
+    if (scaled.size() <= scale)
+        scaled.insert(0, scale + 1 - scaled.size(), '0');
+    const size_t decimalPoint = scaled.size() - scale;
+    return BigDecimal(scaled.substr(0, decimalPoint) + "." + scaled.substr(decimalPoint));
+}
+
+BigDecimal decimalTolerance()
+{
+    const int fractionalPlaces = std::max(2, BD_DIV_PRECISION - 2);
+    return BigDecimal("0." + std::string(static_cast<size_t>(fractionalPlaces - 1), '0') + "1");
+}
+
+BigDecimal truncateDecimal(BigDecimal value)
+{
+    if (value.fractional.size() > static_cast<size_t>(std::max(0, BD_DIV_PRECISION)))
+    {
+        value.fractional.resize(static_cast<size_t>(BD_DIV_PRECISION));
+        value.normalize();
+    }
+    return value;
+}
+
+BigDecimal decimalLogSeries(BigDecimal mantissa)
+{
+    int squareRoots = 0;
+    while (mantissa > BigDecimal("2"))
+    {
+        mantissa = mantissa.sqrt();
+        ++squareRoots;
+    }
+
+    const BigDecimal z = (mantissa - BigDecimal("1")) / (mantissa + BigDecimal("1"));
+    const BigDecimal zSquared = z * z;
+    BigDecimal term = z;
+    BigDecimal sum("0");
+    for (int denominator = 1; denominator < 2000; denominator += 2)
+    {
+        const BigDecimal contribution = term / BigDecimal(denominator);
+        if (contribution == BigDecimal("0"))
+            break;
+        sum = sum + contribution;
+        term = term * zSquared;
+    }
+    sum = sum * BigDecimal("2");
+    for (int i = 0; i < squareRoots; ++i)
+        sum = sum * BigDecimal("2");
+    return sum;
+}
+
+BigDecimal decimalLn10()
+{
+    static const BigDecimal value = decimalLogSeries(BigDecimal("10"));
+    return value;
+}
+
+BigDecimal decimalLnPositive(const BigDecimal &value)
+{
+    if (value <= BigDecimal("0"))
+        throw std::runtime_error("power with a fractional exponent requires a positive base");
+    if (value == BigDecimal("1"))
+        return BigDecimal("0");
+
+    const int order = decimalOrderOfMagnitude(value);
+    std::string digits;
+    if (value.integer != "0")
+        digits = value.integer + value.fractional;
+    else
+    {
+        const size_t first = value.fractional.find_first_not_of('0');
+        digits = value.fractional.substr(first);
+    }
+
+    std::string mantissa = digits.substr(0, 1);
+    if (digits.size() > 1)
+        mantissa += "." + digits.substr(1);
+    const BigDecimal normalized(mantissa);
+    return decimalLogSeries(normalized) + decimalLn10() * BigDecimal(order);
+}
+
+BigDecimal decimalExp(const BigDecimal &value)
+{
+    BigDecimal reduced = value;
+    const bool negative = reduced.negative;
+    reduced.negative = false;
+    int reductions = 0;
+    while (reduced > BigDecimal("0.1"))
+    {
+        reduced = reduced / BigDecimal("2");
+        if (++reductions > 100000)
+            throw std::runtime_error("exponent is too large to evaluate");
+    }
+    if (negative)
+        reduced.negative = true;
+
+    BigDecimal sum("1");
+    BigDecimal term("1");
+    for (int i = 1; i < 1000; ++i)
+    {
+        term = (term * reduced) / BigDecimal(i);
+        if (term == BigDecimal("0"))
+            break;
+        sum = sum + term;
+    }
+    for (int i = 0; i < reductions; ++i)
+        sum = sum * sum;
+    return truncateDecimal(std::move(sum));
+}
+}
+
+BigDecimal BigDecimal::sqrt() const
+{
+    if (negative)
+        throw std::runtime_error("sqrt() requires a non-negative number");
+    if (*this == BigDecimal("0"))
+        return BigDecimal("0");
+
+    BigDecimal estimate = decimalPowerOfTen(floorDivide(decimalOrderOfMagnitude(*this), 2));
+    const BigDecimal tolerance = decimalTolerance();
+    for (int i = 0; i < 4096; ++i)
+    {
+        const BigDecimal next = (estimate + *this / estimate) / BigDecimal("2");
+        const BigDecimal difference = decimalDistance(next, estimate);
+        if (next == estimate || difference <= tolerance)
+            return next;
+        estimate = next;
+    }
+    throw std::runtime_error("sqrt() did not converge");
+}
+
+BigDecimal BigDecimal::cbrt() const
+{
+    if (*this == BigDecimal("0"))
+        return BigDecimal("0");
+    BigDecimal magnitude = *this;
+    magnitude.negative = false;
+    BigDecimal estimate = decimalPowerOfTen(floorDivide(decimalOrderOfMagnitude(magnitude), 3));
+    const BigDecimal tolerance = decimalTolerance();
+    for (int i = 0; i < 4096; ++i)
+    {
+        BigDecimal next =
+            (estimate * BigDecimal("2") + magnitude / (estimate * estimate)) / BigDecimal("3");
+        const BigDecimal difference = decimalDistance(next, estimate);
+        if (next == estimate || difference <= tolerance)
+        {
+            if (negative)
+                next.negative = true;
+            return next;
+        }
+        estimate = next;
+    }
+    throw std::runtime_error("cbrt() did not converge");
+}
+
+BigDecimal BigDecimal::pow(const BigDecimal &exponent) const
+{
+    if (exponent == BigDecimal("0"))
+        return BigDecimal("1");
+    if (*this == BigDecimal("0"))
+    {
+        if (exponent.negative)
+            throw std::runtime_error("zero cannot be raised to a negative power");
+        return BigDecimal("0");
+    }
+
+    if (exponent.fractional.empty())
+    {
+        std::string remaining = exponent.integer;
+        BigDecimal factor = *this;
+        BigDecimal result("1");
+        while (remaining != "0")
+        {
+            std::string quotient, remainder;
+            div_raw(remaining, "2", quotient, remainder);
+            if (remainder == "1")
+                result = result * factor;
+            remaining = std::move(quotient);
+            if (remaining != "0")
+                factor = factor * factor;
+        }
+        return exponent.negative ? BigDecimal("1") / result : result;
+    }
+
+    if (negative)
+        throw std::runtime_error("a negative base requires an integer exponent");
+    return decimalExp(exponent * decimalLnPositive(*this));
+}
+
 std::string BigDecimal::to_string() const
 {
     std::string out;
@@ -298,8 +530,8 @@ inline DictValue::DictValue(Dict v)
     : RuntimeValueBase(RtKind::DICT), value(std::move(v)) {}
 inline FuncValue::FuncValue(FuncT v, bool worker)
     : RuntimeValueBase(RtKind::FUNCTION), value(std::move(v)), is_worker(worker) {}
-inline NilValue::NilValue()
-    : RuntimeValueBase(RtKind::NIL) {}
+inline NullValue::NullValue()
+    : RuntimeValueBase(RtKind::NULL_VALUE) {}
 inline ClassMetaValue::ClassMetaValue(std::shared_ptr<ClassMeta> v)
     : RuntimeValueBase(RtKind::CLASS_META), value(std::move(v)) {}
 
@@ -321,7 +553,7 @@ inline std::string ObjectValue::to_string() const
 
 // RuntimeVal 构造
 inline RuntimeVal::RuntimeVal()
-    : ptr(std::make_unique<NilValue>()) {}
+    : ptr(std::make_unique<NullValue>()) {}
 inline RuntimeVal::RuntimeVal(std::unique_ptr<RuntimeValueBase> basePtr)
     : ptr(std::move(basePtr)) {}
 inline RuntimeVal::RuntimeVal(BigDecimal n)
@@ -496,13 +728,13 @@ inline std::unique_ptr<RuntimeValueBase> FuncValue::clone() const
 {
     return std::make_unique<FuncValue>(value, is_worker);
 }
-inline std::string NilValue::to_string() const
+inline std::string NullValue::to_string() const
 {
-    return "<null>";
+    return "null";
 }
-inline std::unique_ptr<RuntimeValueBase> NilValue::clone() const
+inline std::unique_ptr<RuntimeValueBase> NullValue::clone() const
 {
-    return std::make_unique<NilValue>();
+    return std::make_unique<NullValue>();
 }
 inline std::string ClassMetaValue::to_string() const
 {
@@ -563,7 +795,7 @@ inline bool operator==(const RuntimeVal &a, const RuntimeVal &b)
         return a.as_func()->value.second == b.as_func()->value.second;
     case RtKind::TASK:
         return a.as_task()->value.get() == b.as_task()->value.get();
-    case RtKind::NIL:
+    case RtKind::NULL_VALUE:
         return true;
     case RtKind::CLASS_META:
         return a.as_classmeta()->value.get() == b.as_classmeta()->value.get();
@@ -638,7 +870,7 @@ inline bool operator<(const RuntimeVal &a, const RuntimeVal &b)
         return a.as_func()->value.second < b.as_func()->value.second;
     case RtKind::TASK:
         return std::less<const WorkerTaskState *>{}(a.as_task()->value.get(), b.as_task()->value.get());
-    case RtKind::NIL:
+    case RtKind::NULL_VALUE:
         return false;
     case RtKind::CLASS_META:
         return a.as_classmeta()->value.get() < b.as_classmeta()->value.get();

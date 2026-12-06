@@ -27,7 +27,7 @@ static int repl_main(const std::string &exePathRaw)
     Console::setColor(Console::Color::Green);
     std::cout << "Shell ";
     Console::setColor(Console::Color::Magenta);
-    std::cout << "3.1.5";
+    std::cout << "3.2.0";
     Console::setColor(Console::Color::BrightGreen);
     std::cout << "Release (enter exit/quit to exit | enter copyright to get license information | enter help to get help information)" << std::endl;
     Console::setColor(Console::Color::Reset);
@@ -106,7 +106,7 @@ static int repl_main(const std::string &exePathRaw)
 #ifdef SAND_ENABLE_QT_WIDGETS
             interp.runWidgets();
 #endif
-            if (ret.type() != RtKind::NIL)
+            if (ret.type() != RtKind::NULL_VALUE)
             {
                 Console::setColor(Console::Color::Cyan);
                 std::cout << "=> " << ret.to_string() << "\n";
