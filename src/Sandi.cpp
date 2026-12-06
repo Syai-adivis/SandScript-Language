@@ -371,8 +371,8 @@ power          ::= primary [ "^" unary ] ;
 
 primary        ::= NUM
                  | STR
-             | REGEX
-             | "null"
+                 | REGEX
+                 | "null"
                  | "(" expr ")"
                  | array_lit
                  | dict_lit
@@ -402,8 +402,9 @@ letter         ::= "a"..."z" | "A"..."Z" ;
 digit          ::= "0"..."9" ;
 non_ascii      ::= #x80 ... #xFFFF ;
 type_name      ::= "number" | "string" | "array" | "dict" | "range" | "function" | "object" | "task" | "regex" | "unit" | "dyna" ;
+(* Unannotated variables, parameters and function returns are dyna. *)
+(* Built-ins have static signatures, for example number(STR) -> NUM and args() -> array. *)
 regex_match    ::= STR "->" REGEX ;  (* yields numeric 1 on match, otherwise 0 *)
-numeric        ::= sqrt(NUM) | cbrt(NUM) | pow(NUM, NUM) | NUM "^" NUM ;
 
 (* Keywords: if,else,while,for,in,func,worker,return,break,continue,output,input,range,from,import,class,static,new,super,begin,end,and,or,not,widget,property,slot *)
 (* Operators: ++,--,+=,-=,*=,/=,+,-,*,/,==,!=,<,>,<=,>=,&&,||,!,=,.,... *)

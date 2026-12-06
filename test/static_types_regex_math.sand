@@ -6,18 +6,30 @@ func empty(): unit {
     return
 }
 
+func dynamicReturn(value) {
+    return value
+}
+
 count: number = doubleValue(21)
 message: string = "item-42"
 pattern: regex = @\d+@
 dynamicValue: dyna = "unrestricted"
 dynamicValue = 7
 nothing: unit = null
+untypedValue = "dynamic"
+dynamicResult: dyna = dynamicReturn(untypedValue)
+convertedNumber: number = number("42")
+commandArguments: array = args()
 
 outputLine(count)
 outputLine(message -> pattern)
 outputLine(dynamicValue)
 outputLine(nothing)
 outputLine(empty())
+outputLine("Counter:" + string(count))
+outputLine(dynamicResult)
+outputLine(convertedNumber)
+outputLine(len(commandArguments))
 outputLine(2 / 1.5)
 outputLine(sqrt(2))
 outputLine(cbrt(-8))

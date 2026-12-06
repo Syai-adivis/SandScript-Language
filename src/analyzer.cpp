@@ -17,6 +17,80 @@ using StaticFunctionTable = std::unordered_map<std::string, StaticFunctionSignat
 
 void checkStaticFunction(const ASTNode &function, const StaticFunctionTable &functions);
 
+const StaticFunctionSignature *findStaticBuiltin(const std::string &name)
+{
+    static const StaticFunctionTable builtins = []
+    {
+        StaticFunctionTable signatures;
+        const auto add = [&signatures](const std::string &name,
+                                       std::vector<std::string> parameters,
+                                       const std::string &returnType,
+                                       size_t requiredParameters,
+                                       bool variadic = false)
+        {
+            signatures.emplace(name, StaticFunctionSignature{
+                                         std::move(parameters), returnType,
+                                         requiredParameters, variadic});
+        };
+
+        add("output", {}, "unit", 0, true);
+        add("outputLine", {}, "unit", 0, true);
+        add("setOutputColor", {"string"}, "unit", 1);
+        add("prminput", {"dyna"}, "string", 1);
+        add("input", {}, "string", 0);
+        add("number", {"string"}, "number", 1);
+        add("string", {"dyna"}, "string", 1);
+        add("time", {}, "number", 0);
+        add("time_ms", {}, "number", 0);
+        add("load_plugin", {"string"}, "number", 1);
+        add("plugin_call", {"number", "string", "string"}, "string", 3);
+        add("unload_plugin", {"number"}, "unit", 1);
+        add("read_file", {"string"}, "string", 1);
+        add("write_file", {"string", "string"}, "number", 2);
+        add("file_open", {"string", "string"}, "number", 2);
+        add("file_close", {"number"}, "unit", 1);
+        add("file_read", {"number"}, "string", 1);
+        add("file_write", {"number", "string"}, "number", 2);
+        add("message_box", {"string", "string"}, "unit", 2);
+        add("confirm_dialog", {"string", "string"}, "number", 2);
+        add("confirmDialog", {"string", "string"}, "number", 2);
+        add("open_file_dialog", {"string"}, "string", 0);
+        add("save_file_dialog", {"string"}, "string", 0);
+        add("openFileDialog", {"string"}, "string", 0);
+        add("saveFileDialog", {"string"}, "string", 0);
+        add("input_dialog", {"string", "string"}, "string", 2);
+        add("inputDialog", {"string", "string"}, "string", 2);
+        add("timer", {"number", "function"}, "number", 2);
+        add("timer_start", {"number"}, "unit", 1);
+        add("timer_stop", {"number"}, "unit", 1);
+        add("timer_set_interval", {"number", "number"}, "unit", 2);
+        add("sleep", {"number"}, "unit", 1);
+        add("worker_done", {"task"}, "number", 1);
+        add("wait", {"task"}, "dyna", 1);
+        add("stop_worker", {"task"}, "number", 1);
+        add("worker_cancelled", {"task"}, "number", 0);
+        add("args", {}, "array", 0);
+        add("conc", {"array", "dyna"}, "array", 2);
+        add("len", {"array|range|string"}, "number", 1);
+        add("sqrt", {"number"}, "number", 1);
+        add("csqrt", {"number"}, "number", 1);
+        add("abs", {"number"}, "number", 1);
+        add("pow", {"number", "number"}, "number", 2);
+        add("cpow", {"number", "number"}, "number", 2);
+        add("cbrt", {"number"}, "number", 1);
+        add("ccbrt", {"number"}, "number", 1);
+        add("pi", {}, "number", 0);
+        add("system", {"string"}, "unit", 1);
+        add("exit", {"number"}, "unit", 0);
+        add("httpGet", {"string"}, "string", 1);
+        add("httpPost", {"string", "string"}, "string", 2);
+        return signatures;
+    }();
+
+    const auto it = builtins.find(name);
+    return it == builtins.end() ? nullptr : &it->second;
+}
+
 std::string normalizeStaticType(const std::string &type, size_t line)
 {
     if (type.empty() || type == "dyna" || type == "dynamic")
@@ -40,9 +114,25 @@ void requireStaticType(const std::string &actual, const std::string &expected,
 {
     if (actual.empty() || expected.empty() || expected == "dyna" || actual == "dyna")
         return;
-    if (actual != expected)
-        throw std::runtime_error("[" + std::to_string(line) + "] static type error: " +
-                                 context + " expects " + expected + ", got " + actual);
+    if (expected.find('|') != std::string::npos)
+    {
+        size_t start = 0;
+        while (start <= expected.size())
+        {
+            const size_t separator = expected.find('|', start);
+            const std::string option = expected.substr(
+                start, separator == std::string::npos ? std::string::npos : separator - start);
+            if (actual == option)
+                return;
+            if (separator == std::string::npos)
+                break;
+            start = separator + 1;
+        }
+    }
+    else if (actual == expected)
+        return;
+    throw std::runtime_error("[" + std::to_string(line) + "] static type error: " +
+                             context + " expects " + expected + ", got " + actual);
 }
 
 std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
@@ -144,46 +234,38 @@ std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
     }
     case ASTNode::CALL:
     {
+        std::vector<std::string> argumentTypes;
+        argumentTypes.reserve(node->children.size());
         for (const auto &child : node->children)
-            inferStaticExpression(child.get(), env, functions);
+            argumentTypes.push_back(inferStaticExpression(child.get(), env, functions));
+
+        if (const StaticFunctionSignature *builtin = findStaticBuiltin(node->val))
+        {
+            const size_t supplied = argumentTypes.size();
+            if (supplied < builtin->requiredParameters ||
+                (!builtin->variadic && supplied > builtin->parameters.size()))
+                throw std::runtime_error("[" + std::to_string(node->line) +
+                                         "] static type error: function '" + node->val +
+                                         "' called with wrong number of arguments");
+            for (size_t i = 0; i < supplied && i < builtin->parameters.size(); ++i)
+                requireStaticType(argumentTypes[i], builtin->parameters[i], node->line,
+                                  "argument " + std::to_string(i + 1) + " to '" + node->val + "'");
+            return builtin->returnType;
+        }
         auto signature = functions.find(node->val);
         if (signature != functions.end())
         {
-            const size_t supplied = node->children.size();
+            const size_t supplied = argumentTypes.size();
             if (supplied < signature->second.requiredParameters ||
                 (!signature->second.variadic && supplied > signature->second.parameters.size()))
                 throw std::runtime_error("[" + std::to_string(node->line) +
                                          "] static type error: function '" + node->val +
                                          "' called with wrong number of arguments");
             for (size_t i = 0; i < supplied && i < signature->second.parameters.size(); ++i)
-                requireStaticType(inferStaticExpression(node->children[i].get(), env, functions),
-                                  signature->second.parameters[i], node->line,
+                requireStaticType(argumentTypes[i], signature->second.parameters[i], node->line,
                                   "argument " + std::to_string(i + 1) + " to '" + node->val + "'");
             return signature->second.returnType;
         }
-        if (node->val == "sqrt" || node->val == "csqrt" || node->val == "cbrt" ||
-            node->val == "ccbrt" || node->val == "abs" || node->val == "pow" ||
-            node->val == "cpow" || node->val == "pi")
-        {
-            const size_t expected = node->val == "pi" ? 0 :
-                                    (node->val == "pow" || node->val == "cpow" ? 2 : 1);
-            if (node->children.size() != expected)
-                throw std::runtime_error("[" + std::to_string(node->line) +
-                                         "] static type error: wrong number of arguments to '" +
-                                         node->val + "'");
-            for (const auto &child : node->children)
-                requireStaticType(inferStaticExpression(child.get(), env, functions), "number",
-                                  node->line, "argument to '" + node->val + "'");
-            return "number";
-        }
-        if (node->val == "len")
-            return "number";
-        if (node->val == "input" || node->val == "openFileDialog" ||
-            node->val == "saveFileDialog" || node->val == "inputDialog")
-            return "string";
-        if (node->val == "confirmDialog" || node->val == "worker_done" ||
-            node->val == "worker_cancelled")
-            return "number";
         return {};
     }
     case ASTNode::INDEX:
@@ -218,8 +300,7 @@ void checkStaticFunction(const ASTNode &function, const StaticFunctionTable &fun
             continue;
         const std::string parameterName = parameter->children[0]->val;
         const std::string type = normalizeStaticType(parameter->val2, parameter->line);
-        if (type != "dyna")
-            local[parameterName] = type;
+        local[parameterName] = type;
         if (parameter->children.size() > 1)
             requireStaticType(inferStaticExpression(parameter->children[1].get(), local, functions),
                               type, parameter->line, "default value for parameter '" + parameterName + "'");
@@ -258,8 +339,8 @@ void checkStaticFunction(const ASTNode &function, const StaticFunctionTable &fun
                                       "assignment to '" + node.val + "'");
                     env[node.val] = expected;
                 }
-                else if (node.val2 == "dyna")
-                    env.erase(node.val);
+                else
+                    env[node.val] = "dyna";
             }
             break;
         case ASTNode::RETURN:
@@ -402,8 +483,8 @@ void validate_static_types(const ASTNode &program)
                 requireStaticType(actual, expected, node.line, "assignment to '" + node.val + "'");
                 env[node.val] = expected;
             }
-            else if (node.val2 == "dyna")
-                env.erase(node.val);
+            else
+                env[node.val] = "dyna";
             return;
         }
         if (node.kind == ASTNode::IF || node.kind == ASTNode::WHILE)
