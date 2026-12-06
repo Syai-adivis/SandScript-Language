@@ -2,7 +2,7 @@
     "name": "sand-lang",
     "repository": {
         "type": "git",
-        "url" : "https://github.com/Syai-adivis/SandScript-Language.git"
+        "url": "https://github.com/Syai-adivis/SandScript-Language.git"
     },
     "displayName": "Sand Language",
     "description": "Sand script language support",
@@ -22,7 +22,8 @@
                     "sand"
                 ],
                 "extensions": [
-                    ".sand"
+                    ".sand",
+                    ".sdoc"
                 ],
                 "configuration": "./language-configuration.json"
             }
