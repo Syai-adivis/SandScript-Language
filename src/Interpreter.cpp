@@ -928,7 +928,12 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                         widgetStack.push_back(senderGuard);
                         try
                         {
-                            invokeFunction(slot, &callbackScope, arguments);
+                            std::vector<RuntimeVal> forwardedArguments = arguments;
+                            const bool variadic = !slot.first.empty() &&
+                                                  slot.first.back().name.rfind("...", 0) == 0;
+                            if (!variadic && forwardedArguments.size() > slot.first.size())
+                                forwardedArguments.resize(slot.first.size());
+                            invokeFunction(slot, &callbackScope, forwardedArguments);
                         }
                         catch (const std::exception &error)
                         {
@@ -1222,6 +1227,16 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     return RuntimeVal(lv <= rv ? BigDecimal(1) : BigDecimal(0));
                 if (node->val == ">=")
                     return RuntimeVal(lv >= rv ? BigDecimal(1) : BigDecimal(0));
+            }
+            if (node->val == "==" || node->val == "!=")
+            {
+                const auto *leftString = lhs.as_str();
+                const auto *rightString = rhs.as_str();
+                if (leftString && rightString)
+                {
+                    const bool equal = leftString->value == rightString->value;
+                    return RuntimeVal(BigDecimal((node->val == "==" ? equal : !equal) ? 1 : 0));
+                }
             }
             if (node->val == "+")
             {

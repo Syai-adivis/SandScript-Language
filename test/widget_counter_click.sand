@@ -1,0 +1,21 @@
+counter: number = 0
+
+widget Window {
+    property Ident = window
+    property title = "Counter"
+    widget GridLayout {
+        property columns = 1
+        property rows = 2
+        widget Label {
+            property Ident = label
+            property text = "Counter:" + string(counter)
+        }
+        widget Button {
+            property Ident = button
+            property text = "Click me"
+            slot clicked >> lambda() {
+                counter++
+            }
+        }
+    }
+}

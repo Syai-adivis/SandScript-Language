@@ -1228,8 +1228,7 @@ public:
             foundSignal = true;
             if (static_cast<size_t>(candidate.parameterCount()) < requiredParameterCount)
                 continue;
-            const size_t forwarded = std::min(parameterTypes.size(),
-                                              static_cast<size_t>(candidate.parameterCount()));
+            const size_t forwarded = static_cast<size_t>(candidate.parameterCount());
             if (forwarded > 4)
                 continue;
 
@@ -1241,7 +1240,8 @@ public:
                     continue;
 
                 bool compatible = true;
-                for (size_t parameter = 0; parameter < forwarded; ++parameter)
+                for (size_t parameter = 0;
+                     parameter < std::min(parameterTypes.size(), forwarded); ++parameter)
                 {
                     const QMetaType signalType = candidate.parameterMetaType(static_cast<int>(parameter));
                     const QMetaType relayType = relayMethod.parameterMetaType(static_cast<int>(parameter));
