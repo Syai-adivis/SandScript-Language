@@ -541,6 +541,7 @@ struct Lexer
 struct Scope
 {
     std::unordered_map<std::string, RuntimeVal> vars;
+    std::unordered_map<std::string, std::vector<std::function<void()>>> observers;
     Scope *parent = nullptr;
     std::shared_ptr<void> lifetime = std::make_shared<int>(0);
     bool isolateWrites = false;
@@ -554,20 +555,53 @@ struct Scope
             return parent->get(name);
         return nullptr;
     }
+    Scope *ownerOf(const std::string &name)
+    {
+        if (vars.find(name) != vars.end())
+            return this;
+        return parent ? parent->ownerOf(name) : nullptr;
+    }
+    void observe(const std::string &name, std::function<void()> callback)
+    {
+        Scope *owner = ownerOf(name);
+        (owner ? owner : this)->observers[name].push_back(std::move(callback));
+    }
+    void notify(const std::string &name)
+    {
+        const auto it = observers.find(name);
+        if (it == observers.end())
+            return;
+        const auto callbacks = it->second;
+        for (const auto &callback : callbacks)
+            callback();
+    }
+    void notifyVariable(const std::string &name)
+    {
+        if (isolateWrites)
+        {
+            notify(name);
+            return;
+        }
+        Scope *owner = ownerOf(name);
+        (owner ? owner : this)->notify(name);
+    }
     void set(const std::string &name, RuntimeVal v)
     {
         if (isolateWrites)
         {
             vars[name] = std::move(v);
+            notify(name);
             return;
         }
-        auto p = get(name);
+        Scope *owner = ownerOf(name);
+        auto p = owner ? &owner->vars.at(name) : nullptr;
         if (p != nullptr)
         {
             *p = std::move(v);
-            return;
         }
-        vars[name] = std::move(v);
+        else
+            vars[name] = std::move(v);
+        (owner ? owner : this)->notify(name);
     }
 };
 struct Interpreter;

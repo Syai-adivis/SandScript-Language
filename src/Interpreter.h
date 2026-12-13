@@ -148,6 +148,8 @@ struct Interpreter
     std::vector<std::string> cmd_args;
     std::vector<std::unique_ptr<ASTNode>> importedModules;
     RuntimeVal *get_lvalue(RuntimeVal &root, ASTNode *idx_node, Scope *scope, EvalFrame &expr_frame, size_t line);
+    RuntimeVal invokeFunction(const FuncT &function, Scope *parent,
+                              const std::vector<RuntimeVal> &arguments);
 
     void import_file(const std::string &path, const std::vector<std::string> &names,
                      bool selective, Scope *target);
@@ -156,6 +158,9 @@ struct Interpreter
 #ifdef SAND_ENABLE_QT_WIDGETS
     std::unique_ptr<ASTNode> cloneWidgetExpr(const ASTNode *node);
     void collectWidgetDependencies(const ASTNode *node, std::vector<std::pair<std::string, std::string>> &dependencies);
+    void collectVariableDependencies(const ASTNode *node, std::vector<std::string> &dependencies);
+    void trackWidgetVariableDependencies(const ASTNode *expression, QWidget *target,
+                                        const std::string &targetProperty, Scope *scope);
 #endif
 };
 #endif

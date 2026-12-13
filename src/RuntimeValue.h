@@ -1,7 +1,7 @@
 #ifndef RUNTIME_VALUE_H
 #define RUNTIME_VALUE_H
 #include "includes.h"
-int BD_DIV_PRECISION = 50;
+inline int BD_DIV_PRECISION = 50;
 
 struct BigDecimal
 {
@@ -34,6 +34,7 @@ class ASTNode;
 struct FuncParamInfo
 {
     std::string name;
+    std::string type;
     ASTNode *default_expr = nullptr;
 };
 
@@ -44,6 +45,7 @@ using SlotFunc = FuncT;
 struct SignalSlotTable
 {
     std::vector<SlotFunc> connections;
+    std::unordered_map<std::string, std::vector<SlotFunc>> namedConnections;
 };
 
 struct ClassMeta

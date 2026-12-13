@@ -12,7 +12,7 @@ int main(int argc, char *argv[])
     if (argc != 2)
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "SandScript interpreter 3.2.0\n";
+        std::cout << "SandScript interpreter 3.3.0\n";
         std::cout << "Usage: qsandi script.sand\n";
         std::cout << "Example: qsandi test.sand\n";
         Console::setColor(Console::Color::Reset);
@@ -21,7 +21,7 @@ int main(int argc, char *argv[])
     if (std::string(argv[1]) == "--version")
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "3.2.0\n";
+        std::cout << "3.3.0\n";
         Console::setColor(Console::Color::Reset);
         return 0;
     }
@@ -279,7 +279,7 @@ limitations under the License.
     if (std::string(argv[1]) == "--help")
     {
         Console::setColor(Console::Color::Green);
-        std::cout << "SandScript interpreter 3.2.0\n";
+        std::cout << "SandScript interpreter 3.3.0\n";
         std::cout << "Usage: qsandi script.sand\n";
         std::cout << "Example: qsandi test.sand\n";
         std::string help = R"XXX(

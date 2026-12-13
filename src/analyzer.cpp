@@ -188,6 +188,8 @@ std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
     case ASTNode::UNARY:
     {
         const std::string operand = inferStaticExpression(node->children[0].get(), env, functions);
+        if (operand == "dyna")
+            return "dyna";
         requireStaticType(operand, node->val == "!" || node->val == "not" ? "number" : "number",
                           node->line, "unary operator");
         return "number";
@@ -202,11 +204,19 @@ std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
             requireStaticType(right, "regex", node->line, "regex match right operand");
             return "number";
         }
-        if (node->val == "+" && left == "string" && right == "string")
+        if (node->val == "+" && (left == "string" || right == "string"))
+        {
+            if (left == "dyna" || right == "dyna")
+                return "dyna";
+            requireStaticType(left, "string", node->line, "string concatenation operand");
+            requireStaticType(right, "string", node->line, "string concatenation operand");
             return "string";
+        }
         if (node->val == "+" || node->val == "-" || node->val == "*" ||
             node->val == "/" || node->val == "^")
         {
+            if (left == "dyna" || right == "dyna")
+                return "dyna";
             requireStaticType(left, "number", node->line, "arithmetic operand");
             requireStaticType(right, "number", node->line, "arithmetic operand");
             return "number";
@@ -219,7 +229,8 @@ std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
         }
         if (node->val == "==" || node->val == "!=")
         {
-            if (!left.empty() && !right.empty() && left != right)
+            if (!left.empty() && !right.empty() && left != right &&
+                left != "dyna" && right != "dyna")
                 throw std::runtime_error("[" + std::to_string(node->line) +
                                          "] static type error: comparison types do not match");
             return "number";
@@ -274,12 +285,149 @@ std::string inferStaticExpression(const ASTNode *node, const StaticTypeEnv &env,
         return {};
     case ASTNode::MEMBER_ACCESS:
         if (!node->children.empty())
-            inferStaticExpression(node->children[0].get(), env, functions);
+        {
+            if (inferStaticExpression(node->children[0].get(), env, functions) == "dyna")
+                return "dyna";
+        }
         return {};
     case ASTNode::MEMBER_CALL:
-        for (const auto &child : node->children)
-            inferStaticExpression(child.get(), env, functions);
-        return {};
+    {
+        std::string receiverType;
+        if (!node->children.empty())
+            receiverType = inferStaticExpression(node->children[0].get(), env, functions);
+        std::vector<std::string> argumentTypes;
+        for (size_t i = 1; i < node->children.size(); ++i)
+            argumentTypes.push_back(inferStaticExpression(node->children[i].get(), env, functions));
+
+        const std::string &method = node->val;
+        const auto checkMethodArguments = [&](size_t minimum, size_t maximum,
+                                              const std::vector<std::string> &expected)
+        {
+            if (argumentTypes.size() < minimum || argumentTypes.size() > maximum)
+                throw std::runtime_error("[" + std::to_string(node->line) +
+                                         "] static type error: member method '" + method +
+                                         "' called with wrong number of arguments");
+            for (size_t i = 0; i < argumentTypes.size() && i < expected.size(); ++i)
+                requireStaticType(argumentTypes[i], expected[i], node->line,
+                                  "argument " + std::to_string(i + 1) + " to '" + method + "'");
+        };
+        if (receiverType == "string")
+        {
+            if (method == "length" || method == "len" || method == "size" ||
+                method == "indexOf" || method == "contains" || method == "startsWith" ||
+                method == "endsWith")
+            {
+                checkMethodArguments(method == "length" || method == "len" || method == "size" ? 0 : 1,
+                                     method == "length" || method == "len" || method == "size" ? 0 : 1,
+                                     {"string"});
+                return "number";
+            }
+            if (method == "split")
+            {
+                checkMethodArguments(1, 1, {"string"});
+                return "array";
+            }
+            if (method == "toNumber" || method == "number")
+            {
+                checkMethodArguments(0, 0, {});
+                return "number";
+            }
+            if (method == "upper" || method == "toUpperCase" || method == "lower" ||
+                method == "toLowerCase" || method == "trim" || method == "replace" ||
+                method == "substring" || method == "slice")
+            {
+                if (method == "replace")
+                    checkMethodArguments(2, 2, {"string", "string"});
+                else if (method == "substring" || method == "slice")
+                    checkMethodArguments(1, 2, {"number", "number"});
+                else
+                    checkMethodArguments(0, 0, {});
+                return "string";
+            }
+        }
+        if (receiverType == "array")
+        {
+            if (method == "length" || method == "len" || method == "size" ||
+                method == "indexOf" || method == "contains" || method == "append" ||
+                method == "push")
+            {
+                if (method == "length" || method == "len" || method == "size")
+                    checkMethodArguments(0, 0, {});
+                else
+                    checkMethodArguments(1, 1, {"dyna"});
+                return "number";
+            }
+            if (method == "join")
+            {
+                checkMethodArguments(1, 1, {"string"});
+                return "string";
+            }
+            if (method == "clear")
+            {
+                checkMethodArguments(0, 0, {});
+                return "unit";
+            }
+            if (method == "reverse")
+            {
+                checkMethodArguments(0, 0, {});
+                return "array";
+            }
+            if (method == "at" || method == "pop")
+            {
+                checkMethodArguments(method == "at" ? 1 : 0, method == "at" ? 1 : 0,
+                                     {"number"});
+                return "dyna";
+            }
+        }
+        if (receiverType == "dict")
+        {
+            if (method == "length" || method == "len" || method == "size" ||
+                method == "containsKey" || method == "has" || method == "remove")
+            {
+                if (method == "length" || method == "len" || method == "size")
+                    checkMethodArguments(0, 0, {});
+                else
+                    checkMethodArguments(1, 1, {"dyna"});
+                return "number";
+            }
+            if (method == "keys" || method == "values")
+            {
+                checkMethodArguments(0, 0, {});
+                return "array";
+            }
+            if (method == "clear")
+            {
+                checkMethodArguments(0, 0, {});
+                return "unit";
+            }
+            if (method == "get" || method == "set")
+            {
+                checkMethodArguments(method == "get" ? 1 : 2, method == "get" ? 1 : 2,
+                                     {"dyna", "dyna"});
+                return "dyna";
+            }
+        }
+        if (receiverType == "number")
+        {
+            if (method == "toString" || method == "string")
+            {
+                checkMethodArguments(0, 0, {});
+                return "string";
+            }
+            if (method == "abs" || method == "sqrt" || method == "cbrt" || method == "pow")
+            {
+                checkMethodArguments(method == "pow" ? 1 : 0, method == "pow" ? 1 : 0,
+                                     {"number"});
+                return "number";
+            }
+        }
+        if (receiverType == "string" || receiverType == "array" ||
+            receiverType == "dict" || receiverType == "number")
+            throw std::runtime_error("[" + std::to_string(node->line) +
+                                     "] static type error: unknown " + receiverType +
+                                     " member method '" + method + "'");
+        return receiverType == "dyna" ? "dyna" : std::string();
+    }
     default:
         for (const auto &child : node->children)
             inferStaticExpression(child.get(), env, functions);

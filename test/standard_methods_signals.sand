@@ -1,0 +1,44 @@
+class SignalSource begin
+end
+
+source = new SignalSource()
+received = 0
+(source.changed >> lambda(value: number) begin
+    received = value
+end)
+emit source.changed(7)
+if (received != 7) begin
+    exit(1)
+end
+
+text = " one,two "
+pieces: array = text.trim().split(",")
+if (pieces.length() != 2) begin
+    exit(2)
+end
+if (pieces[0] != "one") begin
+    exit(3)
+end
+
+numbers: array = [1, 2]
+numbers.append(3)
+if (numbers.join("-") != "1-2-3") begin
+    exit(4)
+end
+if (numbers.pop() != 3 || numbers.length() != 2) begin
+    exit(5)
+end
+
+values: dict = {"answer": 42}
+if (values.get("answer") != 42) begin
+    exit(6)
+end
+values.set("other", "yes")
+if (!values.has("other") || values.keys().length() != 2) begin
+    exit(7)
+end
+if (sqrt(9).toString() != "3") begin
+    exit(8)
+end
+
+outputLine("standard methods and signal arguments passed")

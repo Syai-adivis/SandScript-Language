@@ -13,21 +13,30 @@
 #include <QDateTime>
 #include <QDateEdit>
 #include <QDateTimeEdit>
+#include <QColor>
+#include <QByteArray>
 #include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
+#include <QFont>
+#include <QIcon>
 #include <QDynamicPropertyChangeEvent>
 #include <QEvent>
 #include <QFontComboBox>
 #include <QGraphicsView>
 #include <QGroupBox>
 #include <QKeySequenceEdit>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
+#include <QModelIndex>
 #include <QListWidget>
 #include <QMdiArea>
 #include <QObject>
+#include <QMetaEnum>
+#include <QMetaMethod>
+#include <QMetaProperty>
 #include <QProgressBar>
 #include <QPointer>
 #include <QPushButton>
@@ -52,6 +61,7 @@
 #include <QTreeView>
 #include <QUndoView>
 #include <QVariant>
+#include <QUrl>
 #include <QWidget>
 #include <QCalendarWidget>
 #include <QDial>
@@ -132,7 +142,393 @@ inline QVariant toVariant(const RuntimeVal &value)
     }
     if (const auto *string = value.as_str())
         return QString::fromStdString(string->value);
-    throw std::runtime_error("widget properties require a number or string value");
+    if (const auto *array = value.as_array())
+    {
+        QVariantList items;
+        for (const auto &item : array->value)
+            items.push_back(toVariant(item));
+        return items;
+    }
+    if (const auto *dict = value.as_dict())
+    {
+        QVariantMap items;
+        for (const auto &item : dict->value)
+        {
+            const auto *key = item.first.as_str();
+            if (!key)
+                throw std::runtime_error("Qt map properties require string keys");
+            items.insert(QString::fromStdString(key->value), toVariant(item.second));
+        }
+        return items;
+    }
+    if (value.type() == RtKind::NULL_VALUE)
+        return QVariant();
+    throw std::runtime_error("Qt properties support only SandScript number, string, array, dict, and null values");
+}
+
+inline int toInt(const RuntimeVal &value, const std::string &name);
+inline double toDouble(const RuntimeVal &value, const std::string &name);
+inline bool toBool(const RuntimeVal &value, const std::string &name);
+
+inline QVariant convertToMetaType(const RuntimeVal &value, QMetaType targetType,
+                                  const QMetaObject *metaObject = nullptr,
+                                  QMetaEnum propertyEnum = QMetaEnum())
+{
+    const int typeId = targetType.id();
+    if (targetType.flags().testFlag(QMetaType::IsEnumeration))
+    {
+        int enumValue = 0;
+        if (const auto *number = value.as_num())
+        {
+            bool ok = false;
+            enumValue = QString::fromStdString(number->value.to_string()).toInt(&ok);
+            if (!ok)
+                throw std::runtime_error("Qt enum value must be an integer");
+        }
+        else if (const auto *string = value.as_str())
+        {
+            if (!metaObject)
+                throw std::runtime_error("Qt enum string cannot be resolved without widget metadata");
+            const QByteArray typeName = targetType.name();
+            QMetaEnum found = propertyEnum;
+            for (int i = 0; i < metaObject->enumeratorCount(); ++i)
+            {
+                const QMetaEnum candidate = metaObject->enumerator(i);
+                if (!found.isValid() &&
+                    (typeName.endsWith(candidate.name()) ||
+                     (candidate.isFlag() && typeName.endsWith("Flags") &&
+                      QByteArray(candidate.scope()) == QByteArray("Qt"))))
+                {
+                    found = candidate;
+                }
+            }
+            if (!found.isValid())
+                throw std::runtime_error("Qt enum metadata is unavailable for '" +
+                                         std::string(typeName.constData()) + "'");
+            bool ok = false;
+            if (found.isFlag())
+            {
+                const QStringList keys = QString::fromStdString(string->value).split('|');
+                for (const QString &key : keys)
+                {
+                    const int part = found.keyToValue(key.trimmed().toLatin1().constData(), &ok);
+                    if (!ok)
+                        throw std::runtime_error("unknown Qt enum/flag value '" + key.toStdString() + "'");
+                    enumValue |= part;
+                }
+            }
+            else
+            {
+                enumValue = found.keyToValue(string->value.c_str(), &ok);
+                if (!ok)
+                    throw std::runtime_error("unknown Qt enum value '" + string->value + "'");
+            }
+        }
+        else if (const auto *array = value.as_array())
+        {
+            if (!metaObject)
+                throw std::runtime_error("Qt flag array cannot be resolved without widget metadata");
+            const QByteArray typeName = targetType.name();
+            QMetaEnum found = propertyEnum;
+            for (int i = 0; !found.isValid() && i < metaObject->enumeratorCount(); ++i)
+            {
+                const QMetaEnum candidate = metaObject->enumerator(i);
+                if (typeName.endsWith(candidate.name()) ||
+                    (candidate.isFlag() && typeName.endsWith("Flags") &&
+                     QByteArray(candidate.scope()) == QByteArray("Qt")))
+                    found = candidate;
+            }
+            if (!found.isValid() || !found.isFlag())
+                throw std::runtime_error("Qt property type is not a flag set");
+            for (const auto &item : array->value)
+            {
+                const auto *key = item.as_str();
+                if (!key)
+                    throw std::runtime_error("Qt flag arrays must contain enum-name strings");
+                bool ok = false;
+                const int part = found.keyToValue(key->value.c_str(), &ok);
+                if (!ok)
+                    throw std::runtime_error("unknown Qt flag value '" + key->value + "'");
+                enumValue |= part;
+            }
+        }
+        else
+            throw std::runtime_error("Qt enum properties require a number or enum-name string");
+        return QVariant(targetType, &enumValue);
+    }
+
+    if (typeId == QMetaType::QPoint || typeId == QMetaType::QPointF ||
+        typeId == QMetaType::QSize || typeId == QMetaType::QSizeF ||
+        targetType == QMetaType::fromType<QMargins>() || typeId == QMetaType::QRect ||
+        typeId == QMetaType::QRectF)
+    {
+        const auto *array = value.as_array();
+        if (!array)
+            throw std::runtime_error("Qt geometry properties require an array of numeric components");
+        const auto integerComponent = [&](size_t index)
+        {
+            return toInt(array->value[index], "geometry component");
+        };
+        const auto realComponent = [&](size_t index)
+        {
+            return toDouble(array->value[index], "geometry component");
+        };
+        if (typeId == QMetaType::QPoint && array->value.size() == 2)
+            return QVariant::fromValue(QPoint(integerComponent(0), integerComponent(1)));
+        if (typeId == QMetaType::QSize && array->value.size() == 2)
+            return QVariant::fromValue(QSize(integerComponent(0), integerComponent(1)));
+        if (targetType == QMetaType::fromType<QMargins>() && array->value.size() == 4)
+            return QVariant::fromValue(QMargins(integerComponent(0), integerComponent(1),
+                                                integerComponent(2), integerComponent(3)));
+        if (typeId == QMetaType::QRect && array->value.size() == 4)
+            return QVariant::fromValue(QRect(integerComponent(0), integerComponent(1),
+                                             integerComponent(2), integerComponent(3)));
+        if (typeId == QMetaType::QPointF && array->value.size() == 2)
+            return QVariant::fromValue(QPointF(realComponent(0), realComponent(1)));
+        if (typeId == QMetaType::QSizeF && array->value.size() == 2)
+            return QVariant::fromValue(QSizeF(realComponent(0), realComponent(1)));
+        if (typeId == QMetaType::QRectF && array->value.size() == 4)
+            return QVariant::fromValue(QRectF(realComponent(0), realComponent(1),
+                                              realComponent(2), realComponent(3)));
+        throw std::runtime_error("Qt geometry property has the wrong number of components");
+    }
+
+    if (const auto *string = value.as_str())
+    {
+        const QString text = QString::fromStdString(string->value);
+        if (typeId == QMetaType::QDate)
+        {
+            const QDate date = QDate::fromString(text, Qt::ISODate);
+            if (!date.isValid())
+                throw std::runtime_error("Qt date properties require ISO date strings");
+            return QVariant::fromValue(date);
+        }
+        if (typeId == QMetaType::QTime)
+        {
+            const QTime time = QTime::fromString(text, Qt::ISODateWithMs);
+            if (!time.isValid())
+                throw std::runtime_error("Qt time properties require ISO time strings");
+            return QVariant::fromValue(time);
+        }
+        if (typeId == QMetaType::QDateTime)
+        {
+            const QDateTime dateTime = QDateTime::fromString(text, Qt::ISODateWithMs);
+            if (!dateTime.isValid())
+                throw std::runtime_error("Qt datetime properties require ISO-8601 strings");
+            return QVariant::fromValue(dateTime);
+        }
+        if (typeId == QMetaType::QColor)
+        {
+            const QColor color(text);
+            if (!color.isValid())
+                throw std::runtime_error("invalid Qt color string");
+            return QVariant::fromValue(color);
+        }
+        if (typeId == QMetaType::QUrl)
+            return QVariant::fromValue(QUrl(text));
+        if (typeId == QMetaType::QKeySequence)
+            return QVariant::fromValue(QKeySequence::fromString(text, QKeySequence::PortableText));
+        if (typeId == QMetaType::QFont)
+        {
+            throw std::runtime_error("Qt font properties require a dictionary value");
+        }
+        if (typeId == QMetaType::QPixmap)
+        {
+            QPixmap pixmap(text);
+            if (pixmap.isNull())
+                throw std::runtime_error("cannot load Qt pixmap from '" + string->value + "'");
+            return QVariant::fromValue(pixmap);
+        }
+        if (typeId == QMetaType::QIcon)
+            return QVariant::fromValue(QIcon(text));
+    }
+
+    if (targetType == QMetaType::fromType<QStringList>())
+    {
+        const auto *array = value.as_array();
+        if (!array)
+            throw std::runtime_error("Qt string-list properties require an array of strings");
+        QStringList strings;
+        for (const auto &item : array->value)
+        {
+            const auto *string = item.as_str();
+            if (!string)
+                throw std::runtime_error("Qt string-list properties require an array of strings");
+            strings.push_back(QString::fromStdString(string->value));
+        }
+        return strings;
+    }
+    if (typeId == QMetaType::QFont)
+    {
+        const auto *dict = value.as_dict();
+        if (!dict)
+            throw std::runtime_error("Qt font properties require a dictionary");
+        QFont font;
+        const auto getString = [&](const char *key)
+        {
+            const auto it = dict->value.find(RuntimeVal(std::string(key)));
+            if (it == dict->value.end())
+                return std::string();
+            const auto *string = it->second.as_str();
+            if (!string)
+                throw std::runtime_error(std::string("Qt font field '") + key + "' must be a string");
+            return string->value;
+        };
+        const auto getNumber = [&](const char *key, int defaultValue)
+        {
+            const auto it = dict->value.find(RuntimeVal(std::string(key)));
+            if (it == dict->value.end())
+                return defaultValue;
+            return toInt(it->second, std::string("font.") + key);
+        };
+        const auto getBoolean = [&](const char *key, bool defaultValue)
+        {
+            const auto it = dict->value.find(RuntimeVal(std::string(key)));
+            if (it == dict->value.end())
+                return defaultValue;
+            return toBool(it->second, std::string("font.") + key);
+        };
+        const std::string family = getString("family");
+        if (!family.empty())
+            font.setFamily(QString::fromStdString(family));
+        if (dict->value.find(RuntimeVal(std::string("pointSize"))) != dict->value.end())
+            font.setPointSize(getNumber("pointSize", font.pointSize()));
+        if (dict->value.find(RuntimeVal(std::string("weight"))) != dict->value.end())
+            font.setWeight(static_cast<QFont::Weight>(getNumber("weight", font.weight())));
+        font.setItalic(getBoolean("italic", font.italic()));
+        font.setBold(getBoolean("bold", font.bold()));
+        font.setUnderline(getBoolean("underline", font.underline()));
+        font.setStrikeOut(getBoolean("strikeOut", font.strikeOut()));
+        font.setFixedPitch(getBoolean("fixedPitch", font.fixedPitch()));
+        return QVariant::fromValue(font);
+    }
+
+    QVariant converted = toVariant(value);
+    if (converted.metaType() != targetType && !converted.convert(targetType))
+        throw std::runtime_error("SandScript value cannot be converted to Qt property type '" +
+                                 std::string(targetType.name()) + "'");
+    return converted;
+}
+
+inline RuntimeVal fromVariant(const QVariant &value)
+{
+    if (!value.isValid() || value.metaType().id() == QMetaType::Void)
+        return RuntimeVal();
+    if (value.metaType().id() == QMetaType::Bool)
+        return RuntimeVal(BigDecimal(value.toBool() ? 1 : 0));
+    if (value.metaType() == QMetaType::fromType<QMargins>())
+    {
+        const QMargins margins = value.value<QMargins>();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(margins.left())), RuntimeVal(BigDecimal(margins.top())),
+                                RuntimeVal(BigDecimal(margins.right())), RuntimeVal(BigDecimal(margins.bottom()))});
+    }
+    switch (value.metaType().id())
+    {
+    case QMetaType::Int:
+    case QMetaType::UInt:
+    case QMetaType::LongLong:
+    case QMetaType::ULongLong:
+    case QMetaType::Short:
+    case QMetaType::UShort:
+    case QMetaType::Char:
+    case QMetaType::UChar:
+    case QMetaType::Float:
+    case QMetaType::Double:
+        return RuntimeVal(BigDecimal(QString::number(value.toDouble(), 'g', 15).toStdString()));
+    case QMetaType::QString:
+    case QMetaType::QByteArray:
+        return RuntimeVal(value.toString().toStdString());
+    case QMetaType::QStringList:
+    {
+        Array items;
+        for (const auto &item : value.toStringList())
+            items.emplace_back(item.toStdString());
+        return RuntimeVal(std::move(items));
+    }
+    case QMetaType::QVariantList:
+    {
+        Array items;
+        for (const auto &item : value.toList())
+            items.push_back(fromVariant(item));
+        return RuntimeVal(std::move(items));
+    }
+    case QMetaType::QVariantMap:
+    {
+        DictValue::Dict items;
+        const QVariantMap map = value.toMap();
+        for (auto it = map.cbegin(); it != map.cend(); ++it)
+            items.emplace(RuntimeVal(it.key().toStdString()), fromVariant(it.value()));
+        return RuntimeVal(std::move(items));
+    }
+    case QMetaType::QDate:
+        return RuntimeVal(value.toDate().toString(Qt::ISODate).toStdString());
+    case QMetaType::QTime:
+        return RuntimeVal(value.toTime().toString(Qt::ISODateWithMs).toStdString());
+    case QMetaType::QDateTime:
+        return RuntimeVal(value.toDateTime().toString(Qt::ISODateWithMs).toStdString());
+    case QMetaType::QColor:
+        return RuntimeVal(value.value<QColor>().name(QColor::HexArgb).toStdString());
+    case QMetaType::QPoint:
+    {
+        const QPoint point = value.toPoint();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(point.x())), RuntimeVal(BigDecimal(point.y()))});
+    }
+    case QMetaType::QSize:
+    {
+        const QSize size = value.toSize();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(size.width())), RuntimeVal(BigDecimal(size.height()))});
+    }
+    case QMetaType::QRect:
+    {
+        const QRect rect = value.toRect();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(rect.x())), RuntimeVal(BigDecimal(rect.y())),
+                                RuntimeVal(BigDecimal(rect.width())), RuntimeVal(BigDecimal(rect.height()))});
+    }
+    case QMetaType::QPointF:
+    {
+        const QPointF point = value.toPointF();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(QString::number(point.x(), 'g', 15).toStdString())),
+                                RuntimeVal(BigDecimal(QString::number(point.y(), 'g', 15).toStdString()))});
+    }
+    case QMetaType::QSizeF:
+    {
+        const QSizeF size = value.toSizeF();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(QString::number(size.width(), 'g', 15).toStdString())),
+                                RuntimeVal(BigDecimal(QString::number(size.height(), 'g', 15).toStdString()))});
+    }
+    case QMetaType::QRectF:
+    {
+        const QRectF rect = value.toRectF();
+        return RuntimeVal(Array{RuntimeVal(BigDecimal(QString::number(rect.x(), 'g', 15).toStdString())),
+                                RuntimeVal(BigDecimal(QString::number(rect.y(), 'g', 15).toStdString())),
+                                RuntimeVal(BigDecimal(QString::number(rect.width(), 'g', 15).toStdString())),
+                                RuntimeVal(BigDecimal(QString::number(rect.height(), 'g', 15).toStdString()))});
+    }
+    case QMetaType::QUrl:
+        return RuntimeVal(value.toUrl().toString().toStdString());
+    case QMetaType::QKeySequence:
+        return RuntimeVal(value.value<QKeySequence>().toString(QKeySequence::PortableText).toStdString());
+    default:
+        break;
+    }
+    if (value.metaType() == QMetaType::fromType<QFont>())
+    {
+        const QFont font = value.value<QFont>();
+        DictValue::Dict fields;
+        fields.emplace(RuntimeVal("family"), RuntimeVal(font.family().toStdString()));
+        fields.emplace(RuntimeVal("pointSize"), RuntimeVal(BigDecimal(font.pointSize())));
+        fields.emplace(RuntimeVal("weight"), RuntimeVal(BigDecimal(font.weight())));
+        fields.emplace(RuntimeVal("italic"), RuntimeVal(BigDecimal(font.italic() ? 1 : 0)));
+        fields.emplace(RuntimeVal("bold"), RuntimeVal(BigDecimal(font.bold() ? 1 : 0)));
+        fields.emplace(RuntimeVal("underline"), RuntimeVal(BigDecimal(font.underline() ? 1 : 0)));
+        fields.emplace(RuntimeVal("strikeOut"), RuntimeVal(BigDecimal(font.strikeOut() ? 1 : 0)));
+        fields.emplace(RuntimeVal("fixedPitch"), RuntimeVal(BigDecimal(font.fixedPitch() ? 1 : 0)));
+        return RuntimeVal(std::move(fields));
+    }
+    if (value.metaType().flags().testFlag(QMetaType::IsEnumeration))
+        return RuntimeVal(BigDecimal(value.toInt()));
+    throw std::runtime_error("Qt value of type '" + std::string(value.metaType().name()) +
+                             "' has no SandScript natural representation");
 }
 
 inline int toInt(const RuntimeVal &value, const std::string &name)
@@ -245,6 +641,39 @@ inline void SandCanvasWidget::drawText(const RuntimeVal &value)
         QString::fromStdString(text->value)});
     update();
 }
+
+class SandQtSignalRelay : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit SandQtSignalRelay(std::function<void(const std::vector<RuntimeVal> &)> callback,
+                               QObject *parent);
+
+public slots:
+    void relay();
+    void relayBool(bool value);
+    void relayInt(int value);
+    void relayDouble(double value);
+    void relayString(const QString &value);
+    void relayByteArray(const QByteArray &value);
+    void relayStringList(const QStringList &value);
+    void relayVariant(const QVariant &value);
+    void relayDate(const QDate &value);
+    void relayTime(const QTime &value);
+    void relayDateTime(const QDateTime &value);
+    void relayFont(const QFont &value);
+    void relayKeySequence(const QKeySequence &value);
+    void relayModelIndex(const QModelIndex &value);
+    void relayTwoInts(int first, int second);
+    void relayTwoStrings(const QString &first, const QString &second);
+    void relayFourInts(int first, int second, int third, int fourth);
+    void relayTwoModelIndexes(const QModelIndex &first, const QModelIndex &second);
+
+private:
+    void dispatch(std::vector<RuntimeVal> arguments);
+    std::function<void(const std::vector<RuntimeVal> &)> callback;
+};
 
 class QtWidgetRuntime
 {
@@ -480,10 +909,85 @@ public:
         return widget;
     }
 
+    RuntimeVal invokeMethod(QWidget *widget, const std::string &name,
+                            const std::vector<RuntimeVal> &arguments) const
+    {
+        if (!widget)
+            throw std::runtime_error("cannot invoke a method on a null widget");
+        const QMetaObject *metaObject = widget->metaObject();
+        std::string conversionError;
+        bool foundName = false;
+        for (int i = 0; i < metaObject->methodCount(); ++i)
+        {
+            const QMetaMethod method = metaObject->method(i);
+            if (method.name().toStdString() != name ||
+                (method.methodType() != QMetaMethod::Slot && method.methodType() != QMetaMethod::Method) ||
+                method.access() != QMetaMethod::Public)
+                continue;
+            foundName = true;
+            if (static_cast<size_t>(method.parameterCount()) != arguments.size())
+                continue;
+            if (arguments.size() > 10)
+                throw std::runtime_error("Qt methods support at most 10 SandScript arguments");
+
+            std::vector<QVariant> converted;
+            std::vector<QGenericArgument> genericArguments;
+            converted.reserve(arguments.size());
+            genericArguments.reserve(arguments.size());
+            try
+            {
+                for (int arg = 0; arg < method.parameterCount(); ++arg)
+                {
+                    converted.push_back(qt_widget_runtime_detail::convertToMetaType(
+                        arguments[static_cast<size_t>(arg)], method.parameterMetaType(arg), metaObject));
+                    genericArguments.emplace_back(method.parameterMetaType(arg).name(),
+                                                  converted.back().data());
+                }
+            }
+            catch (const std::exception &error)
+            {
+                conversionError = error.what();
+                continue;
+            }
+
+            QGenericReturnArgument returnArgument;
+            QVariant returnValue;
+            const QMetaType returnType = method.returnMetaType();
+            if (returnType.isValid() && returnType.id() != QMetaType::Void)
+            {
+                returnValue = QVariant(returnType, nullptr);
+                returnArgument = QGenericReturnArgument(returnType.name(), returnValue.data());
+            }
+            const auto argAt = [&genericArguments](size_t index) -> QGenericArgument
+            {
+                return index < genericArguments.size() ? genericArguments[index] : QGenericArgument();
+            };
+            const bool invoked = method.invoke(
+                widget, Qt::DirectConnection, returnArgument,
+                argAt(0), argAt(1), argAt(2), argAt(3), argAt(4),
+                argAt(5), argAt(6), argAt(7), argAt(8), argAt(9));
+            if (!invoked)
+                throw std::runtime_error("Qt refused to invoke public method '" + name + "'");
+            return qt_widget_runtime_detail::fromVariant(returnValue);
+        }
+        if (!foundName)
+            throw std::runtime_error("widget has no public Qt slot or invokable method '" + name + "'");
+        if (!conversionError.empty())
+            throw std::runtime_error("cannot invoke Qt method '" + name + "': " + conversionError);
+        throw std::runtime_error("no overload of Qt method '" + name + "' accepts " +
+                                 std::to_string(arguments.size()) + " arguments");
+    }
+
     RuntimeVal propertyValue(QWidget *widget, const std::string &name) const
     {
         if (!widget)
             throw std::runtime_error("cannot read a property from a null widget");
+        if (name == "pixmap")
+        {
+            const QVariant source = widget->property("_sandSource_pixmap");
+            if (source.isValid())
+                return RuntimeVal(source.toString().toStdString());
+        }
         if (name == "x")
             return RuntimeVal(BigDecimal(widget->x()));
         if (name == "y")
@@ -676,13 +1180,14 @@ public:
         const QVariant value = widget->property(name.c_str());
         if (!value.isValid())
             throw std::runtime_error("unknown widget property '" + name + "'");
-        if (value.metaType().id() == QMetaType::Bool)
-            return RuntimeVal(BigDecimal(value.toBool() ? 1 : 0));
-        if (value.canConvert<double>())
-            return RuntimeVal(BigDecimal(QString::number(value.toDouble()).toStdString()));
-        if (value.canConvert<QString>())
-            return RuntimeVal(value.toString().toStdString());
-        throw std::runtime_error("widget property '" + name + "' cannot be read as a Sand value");
+        if (value.metaType().id() == QMetaType::QPixmap ||
+            value.metaType().id() == QMetaType::QIcon)
+        {
+            const QVariant source = widget->property(("_sandSource_" + name).c_str());
+            if (source.isValid())
+                return RuntimeVal(source.toString().toStdString());
+        }
+        return qt_widget_runtime_detail::fromVariant(value);
     }
 
     void trackDependency(QWidget *source, const std::string &property, std::function<void()> update)
@@ -692,146 +1197,115 @@ public:
         eventWatcher->watch(source, property, std::move(update));
     }
 
-    void connectSignal(QWidget *widget, const std::string &signal, std::function<void()> callback)
+    void connectSignal(QWidget *widget, const std::string &signal,
+                       const std::vector<std::string> &parameterTypes,
+                       size_t requiredParameterCount,
+                       std::function<void(const std::vector<RuntimeVal> &)> callback)
     {
         if (!widget)
             throw std::runtime_error("cannot connect a signal on a null widget");
 
-        if (auto *button = qobject_cast<QAbstractButton *>(widget))
+        const size_t openParen = signal.find('(');
+        const std::string signalName = signal.substr(0, openParen);
+        const std::string requestedSignature = openParen == std::string::npos ? std::string() : signal;
+        const QMetaObject *metaObject = widget->metaObject();
+        const QMetaObject *relayMetaObject = &SandQtSignalRelay::staticMetaObject;
+        QMetaMethod selectedSignal;
+        QMetaMethod selectedSlot;
+        size_t selectedScore = 0;
+        bool selected = false;
+        bool foundSignal = false;
+        bool foundCompatibleSignal = false;
+
+        for (int i = 0; i < metaObject->methodCount(); ++i)
         {
-            if (signal == "clicked")
-                QObject::connect(button, &QAbstractButton::clicked, eventWatcher.get(), [callback](bool) { callback(); });
-            else if (signal == "pressed")
-                QObject::connect(button, &QAbstractButton::pressed, eventWatcher.get(), callback);
-            else if (signal == "released")
-                QObject::connect(button, &QAbstractButton::released, eventWatcher.get(), callback);
-            else if (signal == "toggled")
-                QObject::connect(button, &QAbstractButton::toggled, eventWatcher.get(), [callback](bool) { callback(); });
-            else
-                throw std::runtime_error("unsupported button signal '" + signal + "'");
-            return;
+            const QMetaMethod candidate = metaObject->method(i);
+            if (candidate.methodType() != QMetaMethod::Signal ||
+                candidate.name().toStdString() != signalName ||
+                (!requestedSignature.empty() &&
+                 candidate.methodSignature().toStdString() != requestedSignature))
+                continue;
+            foundSignal = true;
+            if (static_cast<size_t>(candidate.parameterCount()) < requiredParameterCount)
+                continue;
+            const size_t forwarded = std::min(parameterTypes.size(),
+                                              static_cast<size_t>(candidate.parameterCount()));
+            if (forwarded > 4)
+                continue;
+
+            for (int slotIndex = 0; slotIndex < relayMetaObject->methodCount(); ++slotIndex)
+            {
+                const QMetaMethod relayMethod = relayMetaObject->method(slotIndex);
+                if (relayMethod.methodType() != QMetaMethod::Slot ||
+                    static_cast<size_t>(relayMethod.parameterCount()) != forwarded)
+                    continue;
+
+                bool compatible = true;
+                for (size_t parameter = 0; parameter < forwarded; ++parameter)
+                {
+                    const QMetaType signalType = candidate.parameterMetaType(static_cast<int>(parameter));
+                    const QMetaType relayType = relayMethod.parameterMetaType(static_cast<int>(parameter));
+                    if (signalType != relayType)
+                    {
+                        compatible = false;
+                        break;
+                    }
+                    const std::string &expected = parameterTypes[parameter];
+                    if (expected.empty() || expected == "dyna" || expected == "dynamic")
+                        continue;
+                    const int typeId = signalType.id();
+                    const bool numberType = signalType.flags().testFlag(QMetaType::IsEnumeration) ||
+                                            typeId == QMetaType::Bool || typeId == QMetaType::Int ||
+                                            typeId == QMetaType::UInt || typeId == QMetaType::LongLong ||
+                                            typeId == QMetaType::ULongLong || typeId == QMetaType::Float ||
+                                            typeId == QMetaType::Double;
+                    const bool stringType = typeId == QMetaType::QString || typeId == QMetaType::QByteArray ||
+                                            typeId == QMetaType::QDate || typeId == QMetaType::QTime ||
+                                            typeId == QMetaType::QDateTime ||
+                                            typeId == QMetaType::QKeySequence;
+                    const bool arrayType = typeId == QMetaType::QStringList || typeId == QMetaType::QVariantList ||
+                                           typeId == QMetaType::QModelIndex;
+                    const bool dictType = typeId == QMetaType::QFont || typeId == QMetaType::QVariantMap;
+                    if ((expected == "number" || expected == "num" || expected == "bool") && !numberType)
+                        compatible = false;
+                    else if ((expected == "string" || expected == "str") && !stringType)
+                        compatible = false;
+                    else if (expected == "array" && !arrayType)
+                        compatible = false;
+                    else if (expected == "dict" && !dictType)
+                        compatible = false;
+                    if (!compatible)
+                        break;
+                }
+                if (!compatible)
+                    continue;
+                foundCompatibleSignal = true;
+                const size_t score = forwarded * 100 +
+                                     (static_cast<size_t>(candidate.parameterCount()) == parameterTypes.size() ? 10 : 0);
+                if (!selected || score > selectedScore)
+                {
+                    selected = true;
+                    selectedScore = score;
+                    selectedSignal = candidate;
+                    selectedSlot = relayMethod;
+                }
+            }
         }
 
-        if (auto *slider = qobject_cast<QAbstractSlider *>(widget))
-        {
-            if (signal != "valueChanged")
-                throw std::runtime_error("unsupported slider signal '" + signal + "'");
-            QObject::connect(slider, &QAbstractSlider::valueChanged, eventWatcher.get(), [callback](int) { callback(); });
-            return;
-        }
+        if (!foundSignal)
+            throw std::runtime_error("widget has no Qt signal '" + signal + "'");
+        if (!foundCompatibleSignal || !selected)
+            throw std::runtime_error("Qt signal '" + signal +
+                                     "' has arguments that cannot be forwarded to the slot");
 
-        if (auto *spinBox = qobject_cast<QSpinBox *>(widget))
+        auto *relay = new SandQtSignalRelay(std::move(callback), eventWatcher.get());
+        const QMetaObject::Connection connection =
+            QObject::connect(widget, selectedSignal, relay, selectedSlot, Qt::DirectConnection);
+        if (!connection)
         {
-            if (signal != "valueChanged")
-                throw std::runtime_error("unsupported spin box signal '" + signal + "'");
-            QObject::connect(spinBox, qOverload<int>(&QSpinBox::valueChanged), eventWatcher.get(), [callback](int) { callback(); });
-            return;
+            delete relay;
+            throw std::runtime_error("Qt failed to connect signal '" + signal + "'");
         }
-
-        if (auto *spinBox = qobject_cast<QDoubleSpinBox *>(widget))
-        {
-            if (signal != "valueChanged")
-                throw std::runtime_error("unsupported double spin box signal '" + signal + "'");
-            QObject::connect(spinBox, qOverload<double>(&QDoubleSpinBox::valueChanged), eventWatcher.get(), [callback](double) { callback(); });
-            return;
-        }
-
-        if (auto *lineEdit = qobject_cast<QLineEdit *>(widget))
-        {
-            if (signal != "textChanged")
-                throw std::runtime_error("unsupported text box signal '" + signal + "'");
-            QObject::connect(lineEdit, &QLineEdit::textChanged, eventWatcher.get(), [callback](const QString &) { callback(); });
-            return;
-        }
-
-        if (auto *plainText = qobject_cast<QPlainTextEdit *>(widget))
-        {
-            if (signal != "textChanged")
-                throw std::runtime_error("unsupported plain text signal '" + signal + "'");
-            QObject::connect(plainText, &QPlainTextEdit::textChanged, eventWatcher.get(), callback);
-            return;
-        }
-
-        if (auto *keySequenceEdit = qobject_cast<QKeySequenceEdit *>(widget))
-        {
-            if (signal != "keySequenceChanged")
-                throw std::runtime_error("unsupported key sequence signal '" + signal + "'");
-            QObject::connect(keySequenceEdit, &QKeySequenceEdit::keySequenceChanged, eventWatcher.get(),
-                             [callback](const QKeySequence &) { callback(); });
-            return;
-        }
-
-        if (auto *fontCombo = qobject_cast<QFontComboBox *>(widget))
-        {
-            if (signal != "currentFontChanged")
-                throw std::runtime_error("unsupported font combo box signal '" + signal + "'");
-            QObject::connect(fontCombo, &QFontComboBox::currentFontChanged, eventWatcher.get(),
-                             [callback](const QFont &) { callback(); });
-            return;
-        }
-
-        if (auto *comboBox = qobject_cast<QComboBox *>(widget))
-        {
-            if (signal != "currentIndexChanged" && signal != "activated")
-                throw std::runtime_error("unsupported combo box signal '" + signal + "'");
-            if (signal == "activated")
-                QObject::connect(comboBox, qOverload<int>(&QComboBox::activated), eventWatcher.get(), [callback](int) { callback(); });
-            else
-                QObject::connect(comboBox, qOverload<int>(&QComboBox::currentIndexChanged), eventWatcher.get(), [callback](int) { callback(); });
-            return;
-        }
-
-        if (auto *list = qobject_cast<QListWidget *>(widget))
-        {
-            if (signal != "currentRowChanged" && signal != "currentItemChanged")
-                throw std::runtime_error("unsupported list view signal '" + signal + "'");
-            QObject::connect(list, &QListWidget::currentRowChanged, eventWatcher.get(), [callback](int) { callback(); });
-            return;
-        }
-
-        if (auto *table = qobject_cast<QTableWidget *>(widget))
-        {
-            if (signal != "currentCellChanged")
-                throw std::runtime_error("unsupported table widget signal '" + signal + "'");
-            QObject::connect(table, &QTableWidget::currentCellChanged, eventWatcher.get(),
-                             [callback](int, int, int, int) { callback(); });
-            return;
-        }
-
-        if (auto *view = qobject_cast<QAbstractItemView *>(widget))
-        {
-            if (signal != "currentChanged" && signal != "currentIndexChanged" &&
-                signal != "currentRowChanged" && signal != "currentCellChanged")
-                throw std::runtime_error("unsupported item view signal '" + signal + "'");
-            if (!view->selectionModel())
-                throw std::runtime_error("item view signal requires a model");
-            QObject::connect(view->selectionModel(), &QItemSelectionModel::currentChanged, eventWatcher.get(),
-                             [callback](const QModelIndex &, const QModelIndex &) { callback(); });
-            return;
-        }
-
-        if (auto *dateTimeEdit = qobject_cast<QDateTimeEdit *>(widget))
-        {
-            if (signal == "dateChanged")
-                QObject::connect(dateTimeEdit, &QDateTimeEdit::dateChanged, eventWatcher.get(), [callback](const QDate &) { callback(); });
-            else if (signal == "timeChanged")
-                QObject::connect(dateTimeEdit, &QDateTimeEdit::timeChanged, eventWatcher.get(), [callback](const QTime &) { callback(); });
-            else if (signal == "dateTimeChanged")
-                QObject::connect(dateTimeEdit, &QDateTimeEdit::dateTimeChanged, eventWatcher.get(), [callback](const QDateTime &) { callback(); });
-            else
-                throw std::runtime_error("unsupported date/time edit signal '" + signal + "'");
-            return;
-        }
-
-        if (auto *tabs = qobject_cast<QTabWidget *>(widget))
-        {
-            if (signal != "currentChanged")
-                throw std::runtime_error("unsupported tab widget signal '" + signal + "'");
-            QObject::connect(tabs, &QTabWidget::currentChanged, eventWatcher.get(), [callback](int) { callback(); });
-            return;
-        }
-
-        throw std::runtime_error("signal '" + signal + "' is not supported by this widget");
     }
 
     void addTabPage(QWidget *parent, QWidget *page)
@@ -929,6 +1403,7 @@ public:
             if (pixmap.isNull())
                 throw std::runtime_error("cannot load pixmap '" + string->value + "'");
             label->setPixmap(pixmap);
+            widget->setProperty("_sandSource_pixmap", QString::fromStdString(string->value));
         }
         else if (name == "background")
         {
@@ -1349,7 +1824,29 @@ public:
             buttonBox->setStandardButtons(buttons);
         }
         else
-            widget->setProperty(name.c_str(), qt_widget_runtime_detail::toVariant(value));
+        {
+            const QByteArray propertyName = QByteArray::fromStdString(name);
+            const int propertyIndex = widget->metaObject()->indexOfProperty(propertyName.constData());
+            if (propertyIndex >= 0)
+            {
+                const QMetaProperty property = widget->metaObject()->property(propertyIndex);
+                if (!property.isWritable())
+                    throw std::runtime_error("Qt widget property '" + name + "' is read-only");
+                const QVariant converted = qt_widget_runtime_detail::convertToMetaType(
+                    value, property.metaType(), widget->metaObject(), property.enumerator());
+                if (!property.write(widget, converted))
+                    throw std::runtime_error("Qt rejected value for widget property '" + name + "'");
+                if (value.as_str() &&
+                    (property.metaType().id() == QMetaType::QPixmap ||
+                     property.metaType().id() == QMetaType::QIcon))
+                    widget->setProperty(("_sandSource_" + name).c_str(),
+                                        QString::fromStdString(value.as_str()->value));
+            }
+            else
+            {
+                widget->setProperty(name.c_str(), qt_widget_runtime_detail::toVariant(value));
+            }
+        }
     }
 
     void show(QWidget *widget)

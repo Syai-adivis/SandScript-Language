@@ -564,7 +564,7 @@ inline RuntimeVal::RuntimeVal(Array a)
     : ptr(std::make_unique<ArrayValue>(std::move(a))) {}
 inline RuntimeVal::RuntimeVal(BigDecimal start, BigDecimal end, BigDecimal step)
     : ptr(std::make_unique<LazyRangeValue>(std::move(start), std::move(end), std::move(step))) {}
-inline RuntimeVal::RuntimeVal(Dict d)
+RuntimeVal::RuntimeVal(Dict d)
     : ptr(std::make_unique<DictValue>(std::move(d))) {}
 inline RuntimeVal::RuntimeVal(FuncT f)
     : ptr(std::make_unique<FuncValue>(std::move(f))) {}

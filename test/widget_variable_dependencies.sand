@@ -1,0 +1,16 @@
+counter: number = 0
+
+widget Window {
+    widget Label {
+        property Ident = counterLabel
+        property text = "Counter:" + string(counter)
+    }
+}
+
+counter = 1
+counter++
+counter += 1
+
+if (counterLabel.text != "Counter:3") {
+    exit(1)
+}

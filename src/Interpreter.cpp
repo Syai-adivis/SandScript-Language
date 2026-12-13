@@ -2,6 +2,84 @@
 #include <regex>
 
 #ifdef SAND_ENABLE_QT_WIDGETS
+SandQtSignalRelay::SandQtSignalRelay(
+    std::function<void(const std::vector<RuntimeVal> &)> callback, QObject *parent)
+    : QObject(parent), callback(std::move(callback)) {}
+
+void SandQtSignalRelay::dispatch(std::vector<RuntimeVal> arguments)
+{
+    callback(arguments);
+}
+
+void SandQtSignalRelay::relay() { dispatch({}); }
+void SandQtSignalRelay::relayBool(bool value) { dispatch({RuntimeVal(BigDecimal(value ? 1 : 0))}); }
+void SandQtSignalRelay::relayInt(int value) { dispatch({RuntimeVal(BigDecimal(value))}); }
+void SandQtSignalRelay::relayDouble(double value)
+{
+    dispatch({RuntimeVal(BigDecimal(QString::number(value, 'g', 15).toStdString()))});
+}
+void SandQtSignalRelay::relayString(const QString &value) { dispatch({RuntimeVal(value.toStdString())}); }
+void SandQtSignalRelay::relayByteArray(const QByteArray &value) { dispatch({RuntimeVal(value.toStdString())}); }
+void SandQtSignalRelay::relayStringList(const QStringList &value)
+{
+    Array items;
+    for (const auto &item : value)
+        items.emplace_back(item.toStdString());
+    dispatch({RuntimeVal(std::move(items))});
+}
+void SandQtSignalRelay::relayVariant(const QVariant &value)
+{
+    dispatch({qt_widget_runtime_detail::fromVariant(value)});
+}
+void SandQtSignalRelay::relayDate(const QDate &value)
+{
+    dispatch({RuntimeVal(value.toString(Qt::ISODate).toStdString())});
+}
+void SandQtSignalRelay::relayTime(const QTime &value)
+{
+    dispatch({RuntimeVal(value.toString(Qt::ISODateWithMs).toStdString())});
+}
+void SandQtSignalRelay::relayDateTime(const QDateTime &value)
+{
+    dispatch({RuntimeVal(value.toString(Qt::ISODateWithMs).toStdString())});
+}
+void SandQtSignalRelay::relayFont(const QFont &value)
+{
+    dispatch({qt_widget_runtime_detail::fromVariant(QVariant::fromValue(value))});
+}
+void SandQtSignalRelay::relayKeySequence(const QKeySequence &value)
+{
+    dispatch({RuntimeVal(value.toString(QKeySequence::PortableText).toStdString())});
+}
+void SandQtSignalRelay::relayModelIndex(const QModelIndex &value)
+{
+    dispatch({RuntimeVal(Array{RuntimeVal(BigDecimal(value.row())),
+                               RuntimeVal(BigDecimal(value.column())),
+                               RuntimeVal(value.data().toString().toStdString())})});
+}
+void SandQtSignalRelay::relayTwoInts(int first, int second)
+{
+    dispatch({RuntimeVal(BigDecimal(first)), RuntimeVal(BigDecimal(second))});
+}
+void SandQtSignalRelay::relayTwoStrings(const QString &first, const QString &second)
+{
+    dispatch({RuntimeVal(first.toStdString()), RuntimeVal(second.toStdString())});
+}
+void SandQtSignalRelay::relayFourInts(int first, int second, int third, int fourth)
+{
+    dispatch({RuntimeVal(BigDecimal(first)), RuntimeVal(BigDecimal(second)),
+              RuntimeVal(BigDecimal(third)), RuntimeVal(BigDecimal(fourth))});
+}
+void SandQtSignalRelay::relayTwoModelIndexes(const QModelIndex &first, const QModelIndex &second)
+{
+    dispatch({RuntimeVal(Array{RuntimeVal(BigDecimal(first.row())),
+                               RuntimeVal(BigDecimal(first.column())),
+                               RuntimeVal(first.data().toString().toStdString())}),
+              RuntimeVal(Array{RuntimeVal(BigDecimal(second.row())),
+                               RuntimeVal(BigDecimal(second.column())),
+                               RuntimeVal(second.data().toString().toStdString())})});
+}
+
 std::unique_ptr<ASTNode> Interpreter::cloneWidgetExpr(const ASTNode *node)
 {
     auto clone = std::make_unique<ASTNode>(node->kind);
@@ -27,6 +105,45 @@ void Interpreter::collectWidgetDependencies(
     }
     for (const auto &child : node->children)
         collectWidgetDependencies(child.get(), dependencies);
+}
+
+void Interpreter::collectVariableDependencies(const ASTNode *node,
+                                              std::vector<std::string> &dependencies)
+{
+    if (node->kind == ASTNode::VAR && node->val != "self" && node->val != "super" &&
+        widgetIdentifiers.find(node->val) == widgetIdentifiers.end())
+    {
+        dependencies.push_back(node->val);
+    }
+    for (const auto &child : node->children)
+        collectVariableDependencies(child.get(), dependencies);
+}
+
+void Interpreter::trackWidgetVariableDependencies(const ASTNode *expression, QWidget *target,
+                                                  const std::string &targetProperty, Scope *scope)
+{
+    std::vector<std::string> dependencies;
+    collectVariableDependencies(expression, dependencies);
+    std::sort(dependencies.begin(), dependencies.end());
+    dependencies.erase(std::unique(dependencies.begin(), dependencies.end()), dependencies.end());
+    if (dependencies.empty())
+        return;
+
+    const std::shared_ptr<ASTNode> retainedExpression(cloneWidgetExpr(expression).release());
+    const QPointer<QWidget> targetGuard(target);
+    const std::weak_ptr<void> scopeLifetime = scope->lifetime;
+    for (const auto &dependency : dependencies)
+    {
+        scope->observe(dependency,
+                       [this, retainedExpression, targetGuard, targetProperty, scope, scopeLifetime]()
+                       {
+                           if (!targetGuard || scopeLifetime.expired())
+                               return;
+                           EvalFrame updateFrame = EvalFrame::make_expr_frame();
+                           RuntimeVal updated = eval(retainedExpression.get(), scope, updateFrame);
+                           qtWidgetRuntime.setProperty(targetGuard, targetProperty, updated);
+                       });
+    }
 }
 #endif
 
@@ -189,6 +306,43 @@ void Interpreter::import_file(const std::string &path, const std::vector<std::st
     importedModules.push_back(std::move(ast));
 }
 
+RuntimeVal Interpreter::invokeFunction(const FuncT &function, Scope *parent,
+                                      const std::vector<RuntimeVal> &arguments)
+{
+    if (!function.second)
+        throw std::runtime_error("cannot invoke a function without an implementation");
+
+    Scope callScope(parent);
+    size_t argumentIndex = 0;
+    bool hasVariadic = false;
+    for (const auto &parameter : function.first)
+    {
+        if (parameter.name.rfind("...", 0) == 0)
+        {
+            hasVariadic = true;
+            Array rest;
+            while (argumentIndex < arguments.size())
+                rest.push_back(arguments[argumentIndex++].clone());
+            callScope.set(parameter.name.substr(3), RuntimeVal(std::move(rest)));
+        }
+        else if (argumentIndex < arguments.size())
+            callScope.set(parameter.name, arguments[argumentIndex++].clone());
+        else if (parameter.default_expr)
+        {
+            EvalFrame defaultFrame = EvalFrame::make_expr_frame();
+            callScope.set(parameter.name, eval(parameter.default_expr, &callScope, defaultFrame));
+        }
+        else
+            throw std::runtime_error("slot is missing argument '" + parameter.name + "'");
+    }
+    if (argumentIndex < arguments.size() && !hasVariadic)
+        throw std::runtime_error("slot received more arguments than it declares");
+
+    EvalFrame callFrame;
+    eval(function.second, &callScope, callFrame);
+    return std::move(callFrame.ret_val);
+}
+
 RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
 {
 
@@ -229,6 +383,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 {
                     FuncParamInfo info;
                     info.name = param->children[0]->val;
+                    info.type = param->val2;
                     if (param->children.size() >= 2)
                         info.default_expr = param->children[1].get();
                     params.push_back(std::move(info));
@@ -275,6 +430,8 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                             EvalFrame propertyFrame = EvalFrame::make_expr_frame();
                             RuntimeVal value = eval(exported->children[0].get(), scope, propertyFrame);
                             qtWidgetRuntime.setProperty(widget, exported->val, value);
+                            trackWidgetVariableDependencies(exported->children[0].get(), widget,
+                                                            exported->val, scope);
                         }
                         else if (exported->kind == ASTNode::WIDGET_EXPORT_WIDGET)
                         {
@@ -302,6 +459,8 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                         EvalFrame propertyFrame = EvalFrame::make_expr_frame();
                         RuntimeVal value = eval(child->children[0].get(), scope, propertyFrame);
                         qtWidgetRuntime.setProperty(widget, child->val, value);
+
+                        trackWidgetVariableDependencies(child->children[0].get(), widget, child->val, scope);
 
                         std::vector<std::pair<std::string, std::string>> dependencies;
                         collectWidgetDependencies(child->children[0].get(), dependencies);
@@ -417,6 +576,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                         ASTNode *pd = s->children[i].get();
                         FuncParamInfo pi;
                         pi.name = pd->children[0]->val;
+                        pi.type = pd->val2;
                         if (pd->children.size() >= 2)
                         {
                             pi.default_expr = pd->children[1].get();
@@ -450,6 +610,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                             ASTNode *pd = child->children[i].get();
                             FuncParamInfo pi;
                             pi.name = pd->children[0]->val;
+                            pi.type = pd->val2;
                             if (pd->children.size() >= 2)
                             {
                                 pi.default_expr = pd->children[1].get();
@@ -504,6 +665,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
             EvalFrame rhs_frame = EvalFrame::make_expr_frame();
             auto new_val = eval(node->children[1].get(), scope, rhs_frame);
             *lv = std::move(new_val);
+            scope->notifyVariable(node->val);
             return RuntimeVal();
         }
         case ASTNode::MEMBER_ASSIGN:
@@ -531,6 +693,12 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
             if (obj_ptr != nullptr)
             {
                 obj_ptr->value->members[mem_name] = std::move(rhs_val);
+#ifdef SAND_ENABLE_QT_WIDGETS
+                std::vector<std::string> dependencies;
+                collectVariableDependencies(node->children[0].get(), dependencies);
+                for (const auto &dependency : dependencies)
+                    scope->notifyVariable(dependency);
+#endif
                 return RuntimeVal();
             }
             Console::setColor(Console::Color::Red);
@@ -590,6 +758,15 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     else if (op == "/=")
                         res = lnum->value / rnum->value;
                     lval = std::move(RuntimeVal(res));
+#ifdef SAND_ENABLE_QT_WIDGETS
+                    std::vector<std::string> dependencies;
+                    collectVariableDependencies(baseNode.get(), dependencies);
+                    for (const auto &dependency : dependencies)
+                        scope->notifyVariable(dependency);
+#else
+                    if (baseNode->kind == ASTNode::VAR)
+                        scope->notifyVariable(baseNode->val);
+#endif
                     return RuntimeVal();
                 }
                 return RuntimeVal();
@@ -628,6 +805,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 else if (op == "/=")
                     res = pv_num->value / rhs_num->value;
                 *pv = std::move(RuntimeVal(res));
+                scope->notifyVariable(varname);
                 return RuntimeVal();
             }
         }
@@ -676,6 +854,15 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     lv_num->value = lv_num->value + BigDecimal("1");
                 else
                     lv_num->value = lv_num->value - BigDecimal("1");
+#ifdef SAND_ENABLE_QT_WIDGETS
+                std::vector<std::string> dependencies;
+                collectVariableDependencies(baseNode.get(), dependencies);
+                for (const auto &dependency : dependencies)
+                    scope->notifyVariable(dependency);
+#else
+                if (baseNode->kind == ASTNode::VAR)
+                    scope->notifyVariable(baseNode->val);
+#endif
                 return RuntimeVal(lv_num->value);
             }
             else
@@ -695,6 +882,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     pv_num->value = pv_num->value + BigDecimal("1");
                 else
                     pv_num->value = pv_num->value - BigDecimal("1");
+                scope->notifyVariable(varname);
                 return RuntimeVal(pv_num->value);
             }
         }
@@ -712,6 +900,16 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     throw std::runtime_error("Qt slot target must be a function or lambda with an implementation");
 
                 const FuncT slot = function->value;
+                std::vector<std::string> parameterTypes;
+                size_t requiredParameterCount = 0;
+                for (const auto &parameter : slot.first)
+                {
+                    if (parameter.name.rfind("...", 0) == 0)
+                        break;
+                    parameterTypes.push_back(parameter.type);
+                    if (!parameter.default_expr)
+                        ++requiredParameterCount;
+                }
                 QWidget *sender = widgetStack.back();
                 QPointer<QWidget> senderGuard(sender);
                 Scope *capturedScope = scope;
@@ -719,7 +917,10 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 qtWidgetRuntime.connectSignal(
                     sender,
                     node->val.substr(3),
-                    [this, slot, senderGuard, capturedScope, scopeLifetime]()
+                    parameterTypes,
+                    requiredParameterCount,
+                    [this, slot, senderGuard, capturedScope, scopeLifetime](
+                        const std::vector<RuntimeVal> &arguments)
                     {
                         if (!senderGuard || scopeLifetime.expired())
                             return;
@@ -727,8 +928,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                         widgetStack.push_back(senderGuard);
                         try
                         {
-                            EvalFrame callbackFrame;
-                            eval(slot.second, &callbackScope, callbackFrame);
+                            invokeFunction(slot, &callbackScope, arguments);
                         }
                         catch (const std::exception &error)
                         {
@@ -743,8 +943,16 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 return RuntimeVal();
             }
 #endif
+            ASTNode *signalExpression = node->children[0].get();
+            std::string signalName;
+            ASTNode *signalObjectExpression = signalExpression;
+            if (signalExpression->kind == ASTNode::MEMBER_ACCESS)
+            {
+                signalName = signalExpression->val;
+                signalObjectExpression = signalExpression->children[0].get();
+            }
             EvalFrame lhs_frame = EvalFrame::make_expr_frame();
-            auto lhsVal = eval(node->children[0].get(), scope, lhs_frame);
+            auto lhsVal = eval(signalObjectExpression, scope, lhs_frame);
             auto *lhsObj = lhsVal.as_object();
             if (!lhsObj)
             {
@@ -763,13 +971,24 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 Console::setColor(Console::Color::Reset);
                 return RuntimeVal();
             }
-            lhsObj->value->signalSlots.connections.push_back(fptr->value);
+            if (signalName.empty())
+                lhsObj->value->signalSlots.connections.push_back(fptr->value);
+            else
+                lhsObj->value->signalSlots.namedConnections[signalName].push_back(fptr->value);
             return RuntimeVal();
         }
         case ASTNode::SLOT_DISCONNECT_EXPR:
         {
+            ASTNode *signalExpression = node->children[0].get();
+            std::string signalName;
+            ASTNode *signalObjectExpression = signalExpression;
+            if (signalExpression->kind == ASTNode::MEMBER_ACCESS)
+            {
+                signalName = signalExpression->val;
+                signalObjectExpression = signalExpression->children[0].get();
+            }
             EvalFrame lhs_frame = EvalFrame::make_expr_frame();
-            auto lhsVal = eval(node->children[0].get(), scope, lhs_frame);
+            auto lhsVal = eval(signalObjectExpression, scope, lhs_frame);
             auto *lhsObj = lhsVal.as_object();
             if (!lhsObj)
             {
@@ -778,7 +997,9 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 Console::setColor(Console::Color::Reset);
                 return RuntimeVal();
             }
-            auto &conn = lhsObj->value->signalSlots.connections;
+            auto &conn = signalName.empty()
+                             ? lhsObj->value->signalSlots.connections
+                             : lhsObj->value->signalSlots.namedConnections[signalName];
             if (node->val == "all")
             {
                 conn.clear();
@@ -807,8 +1028,44 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
         }
         case ASTNode::EMIT_EXPR:
         {
+            ASTNode *signalExpression = node->children[0].get();
+            ASTNode *signalObjectExpression = signalExpression;
+            std::string signalName;
+            std::vector<RuntimeVal> arguments;
+            if (signalExpression->kind == ASTNode::CALL)
+            {
+                signalObjectExpression = nullptr;
+                RuntimeVal *candidate = scope->get(signalExpression->val);
+                if (candidate && candidate->as_object())
+                    signalObjectExpression = nullptr;
+                else
+                    signalObjectExpression = signalExpression;
+                if (!signalObjectExpression)
+                {
+                    EvalFrame argumentFrame = EvalFrame::make_expr_frame();
+                    arguments.reserve(signalExpression->children.size());
+                    for (const auto &argument : signalExpression->children)
+                        arguments.push_back(eval(argument.get(), scope, argumentFrame));
+                }
+            }
+            else if (signalExpression->kind == ASTNode::MEMBER_CALL)
+            {
+                signalName = signalExpression->val;
+                signalObjectExpression = signalExpression->children[0].get();
+                EvalFrame argumentFrame = EvalFrame::make_expr_frame();
+                arguments.reserve(signalExpression->children.size() - 1);
+                for (size_t i = 1; i < signalExpression->children.size(); ++i)
+                    arguments.push_back(eval(signalExpression->children[i].get(), scope, argumentFrame));
+            }
             EvalFrame obj_frame = EvalFrame::make_expr_frame();
-            auto signalObjVal = eval(node->children[0].get(), scope, obj_frame);
+            RuntimeVal signalObjVal;
+            if (signalExpression->kind == ASTNode::CALL && !signalObjectExpression)
+            {
+                RuntimeVal *candidate = scope->get(signalExpression->val);
+                signalObjVal = candidate->clone();
+            }
+            else
+                signalObjVal = eval(signalObjectExpression, scope, obj_frame);
             auto *signalObj = signalObjVal.as_object();
             if (!signalObj)
             {
@@ -817,13 +1074,13 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 Console::setColor(Console::Color::Reset);
                 return RuntimeVal();
             }
-            auto snapshot = signalObj->value->signalSlots.connections;
+            const auto &connected = signalName.empty()
+                                        ? signalObj->value->signalSlots.connections
+                                        : signalObj->value->signalSlots.namedConnections[signalName];
+            auto snapshot = connected;
             for (auto &ft : snapshot)
             {
-                Scope fscope(scope);
-                ASTNode *bodyAst = ft.second;
-                EvalFrame child_frame = frame.make_child();
-                eval(bodyAst, &fscope, child_frame);
+                invokeFunction(ft, scope, arguments);
             }
             return RuntimeVal();
         }
@@ -1231,6 +1488,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 ASTNode *pd = node->children[i].get();
                 FuncParamInfo pi;
                 pi.name = pd->children[0]->val;
+                pi.type = pd->val2;
                 if (pd->children.size() >= 2)
                 {
                     pi.default_expr = pd->children[1].get();
@@ -1358,9 +1616,30 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
         case ASTNode::MEMBER_CALL:
         {
             std::string method_name = node->val;
+#ifdef SAND_ENABLE_QT_WIDGETS
+            if (!node->children.empty() && node->children[0]->kind == ASTNode::VAR)
+            {
+                const std::string &receiverName = node->children[0]->val;
+                if (QWidget *widget = resolveWidgetIdentifier(receiverName))
+                {
+                    std::vector<RuntimeVal> arguments;
+                    arguments.reserve(node->children.size() - 1);
+                    for (size_t i = 1; i < node->children.size(); ++i)
+                    {
+                        EvalFrame argumentFrame = EvalFrame::make_expr_frame();
+                        arguments.push_back(eval(node->children[i].get(), scope, argumentFrame));
+                    }
+                    return qtWidgetRuntime.invokeMethod(widget, method_name, arguments);
+                }
+                if (receiverName == "self" ||
+                    widgetIdentifiers.find(receiverName) != widgetIdentifiers.end())
+                    throw std::runtime_error("widget identifier '" + receiverName + "' refers to no live widget");
+            }
+#endif
             bool is_super_call = false;
             std::shared_ptr<ClassMeta> super_lookup_meta;
             RuntimeVal base_val;
+            RuntimeVal *mutableBase = nullptr;
             if (node->children[0]->kind == ASTNode::VAR && node->children[0]->val == "super")
             {
                 is_super_call = true;
@@ -1378,9 +1657,333 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
             }
             else
             {
-                EvalFrame base_frame = EvalFrame::make_expr_frame();
-                base_val = eval(node->children[0].get(), scope, base_frame);
+                if (node->children[0]->kind == ASTNode::VAR)
+                    mutableBase = scope->get(node->children[0]->val);
+                if (mutableBase)
+                    base_val = mutableBase->clone();
+                else
+                {
+                    EvalFrame base_frame = EvalFrame::make_expr_frame();
+                    base_val = eval(node->children[0].get(), scope, base_frame);
+                }
             }
+
+            std::vector<RuntimeVal> arguments;
+            const bool standardReceiver = base_val.as_str() || base_val.as_array() ||
+                                          base_val.as_dict() || base_val.as_num();
+            if (standardReceiver)
+            {
+                arguments.reserve(node->children.size() - 1);
+                for (size_t i = 1; i < node->children.size(); ++i)
+                {
+                    EvalFrame argumentFrame = EvalFrame::make_expr_frame();
+                    arguments.push_back(eval(node->children[i].get(), scope, argumentFrame));
+                }
+            }
+            const auto requireArity = [&](size_t minimum, size_t maximum)
+            {
+                if (arguments.size() < minimum || arguments.size() > maximum)
+                    throw std::runtime_error("member method '" + method_name + "' received the wrong number of arguments");
+            };
+            const auto stringArgument = [&](size_t index) -> const std::string &
+            {
+                const auto *string = arguments[index].as_str();
+                if (!string)
+                    throw std::runtime_error("argument " + std::to_string(index + 1) +
+                                             " to '" + method_name + "' must be a string");
+                return string->value;
+            };
+            const auto indexArgument = [&](size_t index) -> size_t
+            {
+                const auto *number = arguments[index].as_num();
+                size_t result = 0;
+                if (!number || !safe_to_size_t(number->value, result) ||
+                    !number->value.fractional.empty())
+                    throw std::runtime_error("argument " + std::to_string(index + 1) +
+                                             " to '" + method_name + "' must be a non-negative integer");
+                return result;
+            };
+            const auto notifyReceiverMutation = [&]()
+            {
+                if (mutableBase && node->children[0]->kind == ASTNode::VAR)
+                    scope->notifyVariable(node->children[0]->val);
+            };
+
+            if (auto *string = base_val.as_str())
+            {
+                const std::string &value = string->value;
+                if (method_name == "length" || method_name == "len" || method_name == "size")
+                {
+                    requireArity(0, 0);
+                    return RuntimeVal(BigDecimal(std::to_string(value.size())));
+                }
+                if (method_name == "upper" || method_name == "toUpperCase" ||
+                    method_name == "lower" || method_name == "toLowerCase")
+                {
+                    requireArity(0, 0);
+                    std::string result = value;
+                    const bool upper = method_name == "upper" || method_name == "toUpperCase";
+                    std::transform(result.begin(), result.end(), result.begin(),
+                                   [upper](unsigned char character)
+                                   {
+                                       return static_cast<char>(upper ? std::toupper(character)
+                                                                      : std::tolower(character));
+                                   });
+                    return RuntimeVal(std::move(result));
+                }
+                if (method_name == "trim")
+                {
+                    requireArity(0, 0);
+                    const size_t start = value.find_first_not_of(" \t\r\n");
+                    if (start == std::string::npos)
+                        return RuntimeVal(std::string());
+                    const size_t end = value.find_last_not_of(" \t\r\n");
+                    return RuntimeVal(value.substr(start, end - start + 1));
+                }
+                if (method_name == "contains" || method_name == "startsWith" ||
+                    method_name == "endsWith" || method_name == "indexOf")
+                {
+                    requireArity(1, 1);
+                    const std::string &needle = stringArgument(0);
+                    if (method_name == "contains")
+                        return RuntimeVal(BigDecimal(value.find(needle) != std::string::npos ? 1 : 0));
+                    if (method_name == "startsWith")
+                        return RuntimeVal(BigDecimal(value.compare(0, needle.size(), needle) == 0 ? 1 : 0));
+                    if (method_name == "endsWith")
+                        return RuntimeVal(BigDecimal(value.size() >= needle.size() &&
+                                                             value.compare(value.size() - needle.size(), needle.size(), needle) == 0
+                                                         ? 1
+                                                         : 0));
+                    const size_t found = value.find(needle);
+                    return RuntimeVal(BigDecimal(found == std::string::npos ? -1 : static_cast<long long>(found)));
+                }
+                if (method_name == "replace")
+                {
+                    requireArity(2, 2);
+                    const std::string &search = stringArgument(0);
+                    const std::string &replacement = stringArgument(1);
+                    if (search.empty())
+                        throw std::runtime_error("replace() search text cannot be empty");
+                    std::string result = value;
+                    size_t position = 0;
+                    while ((position = result.find(search, position)) != std::string::npos)
+                    {
+                        result.replace(position, search.size(), replacement);
+                        position += replacement.size();
+                    }
+                    return RuntimeVal(std::move(result));
+                }
+                if (method_name == "split")
+                {
+                    requireArity(1, 1);
+                    const std::string &separator = stringArgument(0);
+                    if (separator.empty())
+                        throw std::runtime_error("split() separator cannot be empty");
+                    Array result;
+                    size_t start = 0;
+                    size_t position;
+                    while ((position = value.find(separator, start)) != std::string::npos)
+                    {
+                        result.emplace_back(value.substr(start, position - start));
+                        start = position + separator.size();
+                    }
+                    result.emplace_back(value.substr(start));
+                    return RuntimeVal(std::move(result));
+                }
+                if (method_name == "substring" || method_name == "slice")
+                {
+                    requireArity(1, 2);
+                    const size_t start = indexArgument(0);
+                    if (start > value.size())
+                        throw std::runtime_error("substring start is out of bounds");
+                    const size_t count = arguments.size() == 2 ? indexArgument(1) : std::string::npos;
+                    return RuntimeVal(value.substr(start, count));
+                }
+                if (method_name == "toNumber" || method_name == "number")
+                {
+                    requireArity(0, 0);
+                    try
+                    {
+                        return RuntimeVal(BigDecimal(value));
+                    }
+                    catch (const std::exception &)
+                    {
+                        throw std::runtime_error("string cannot be converted to a number");
+                    }
+                }
+                throw std::runtime_error("unknown string member method '" + method_name + "'");
+            }
+
+            if (auto *array = base_val.as_array())
+            {
+                const bool mutates = method_name == "append" || method_name == "push" ||
+                                     method_name == "pop" || method_name == "reverse" ||
+                                     method_name == "clear";
+                ArrayValue *target = mutableBase ? mutableBase->as_array() : nullptr;
+                if (mutates && !target)
+                    throw std::runtime_error("mutating array methods require a variable receiver");
+                if (method_name == "length" || method_name == "len" || method_name == "size")
+                {
+                    requireArity(0, 0);
+                    return RuntimeVal(BigDecimal(std::to_string(array->value.size())));
+                }
+                if (method_name == "append" || method_name == "push")
+                {
+                    requireArity(1, 1);
+                    target->value.push_back(arguments[0].clone());
+                    notifyReceiverMutation();
+                    return RuntimeVal(BigDecimal(std::to_string(target->value.size())));
+                }
+                if (method_name == "pop")
+                {
+                    requireArity(0, 0);
+                    if (target->value.empty())
+                        throw std::runtime_error("cannot pop an empty array");
+                    RuntimeVal result = target->value.back().clone();
+                    target->value.pop_back();
+                    notifyReceiverMutation();
+                    return result;
+                }
+                if (method_name == "at")
+                {
+                    requireArity(1, 1);
+                    const size_t index = indexArgument(0);
+                    if (index >= array->value.size())
+                        throw std::runtime_error("array index is out of bounds");
+                    return array->value[index].clone();
+                }
+                if (method_name == "contains" || method_name == "indexOf")
+                {
+                    requireArity(1, 1);
+                    const auto it = std::find(array->value.begin(), array->value.end(), arguments[0]);
+                    if (method_name == "contains")
+                        return RuntimeVal(BigDecimal(it == array->value.end() ? 0 : 1));
+                    return RuntimeVal(BigDecimal(it == array->value.end()
+                                                     ? -1
+                                                     : std::distance(array->value.begin(), it)));
+                }
+                if (method_name == "join")
+                {
+                    requireArity(1, 1);
+                    const std::string &separator = stringArgument(0);
+                    std::string result;
+                    for (size_t i = 0; i < array->value.size(); ++i)
+                    {
+                        if (i)
+                            result += separator;
+                        result += array->value[i].to_string();
+                    }
+                    return RuntimeVal(std::move(result));
+                }
+                if (method_name == "reverse")
+                {
+                    requireArity(0, 0);
+                    std::reverse(target->value.begin(), target->value.end());
+                    notifyReceiverMutation();
+                    return mutableBase->clone();
+                }
+                if (method_name == "clear")
+                {
+                    requireArity(0, 0);
+                    target->value.clear();
+                    notifyReceiverMutation();
+                    return RuntimeVal();
+                }
+                throw std::runtime_error("unknown array member method '" + method_name + "'");
+            }
+
+            if (auto *dict = base_val.as_dict())
+            {
+                const bool mutates = method_name == "set" || method_name == "remove" ||
+                                     method_name == "clear";
+                DictValue *target = mutableBase ? mutableBase->as_dict() : nullptr;
+                if (mutates && !target)
+                    throw std::runtime_error("mutating dictionary methods require a variable receiver");
+                if (method_name == "length" || method_name == "len" || method_name == "size")
+                {
+                    requireArity(0, 0);
+                    return RuntimeVal(BigDecimal(std::to_string(dict->value.size())));
+                }
+                if (method_name == "containsKey" || method_name == "has")
+                {
+                    requireArity(1, 1);
+                    return RuntimeVal(BigDecimal(map_find_const(dict->value, arguments[0]) != dict->value.end() ? 1 : 0));
+                }
+                if (method_name == "get")
+                {
+                    requireArity(1, 1);
+                    const auto it = map_find_const(dict->value, arguments[0]);
+                    if (it == dict->value.end())
+                        throw std::runtime_error("dictionary key not found");
+                    return it->second.clone();
+                }
+                if (method_name == "set")
+                {
+                    requireArity(2, 2);
+                    target->value[arguments[0].clone()] = arguments[1].clone();
+                    notifyReceiverMutation();
+                    return arguments[1].clone();
+                }
+                if (method_name == "remove")
+                {
+                    requireArity(1, 1);
+                    const auto it = map_find_const(target->value, arguments[0]);
+                    if (it == target->value.end())
+                        return RuntimeVal(BigDecimal(0));
+                    target->value.erase(it);
+                    notifyReceiverMutation();
+                    return RuntimeVal(BigDecimal(1));
+                }
+                if (method_name == "keys" || method_name == "values")
+                {
+                    requireArity(0, 0);
+                    Array result;
+                    for (const auto &item : dict->value)
+                        result.push_back((method_name == "keys" ? item.first : item.second).clone());
+                    return RuntimeVal(std::move(result));
+                }
+                if (method_name == "clear")
+                {
+                    requireArity(0, 0);
+                    target->value.clear();
+                    notifyReceiverMutation();
+                    return RuntimeVal();
+                }
+                throw std::runtime_error("unknown dictionary member method '" + method_name + "'");
+            }
+
+            if (auto *number = base_val.as_num())
+            {
+                if (method_name == "abs")
+                {
+                    requireArity(0, 0);
+                    BigDecimal result = number->value;
+                    result.negative = false;
+                    return RuntimeVal(std::move(result));
+                }
+                if (method_name == "sqrt" || method_name == "cbrt")
+                {
+                    requireArity(0, 0);
+                    if (method_name == "sqrt" && number->value.negative)
+                        throw std::runtime_error("sqrt() negative input");
+                    return RuntimeVal(method_name == "sqrt" ? number->value.sqrt() : number->value.cbrt());
+                }
+                if (method_name == "pow")
+                {
+                    requireArity(1, 1);
+                    const auto *exponent = arguments[0].as_num();
+                    if (!exponent)
+                        throw std::runtime_error("pow() exponent must be a number");
+                    return RuntimeVal(number->value.pow(exponent->value));
+                }
+                if (method_name == "toString" || method_name == "string")
+                {
+                    requireArity(0, 0);
+                    return RuntimeVal(number->value.to_string());
+                }
+                throw std::runtime_error("unknown number member method '" + method_name + "'");
+            }
+
             auto *obj_ptr = base_val.as_object();
             if (obj_ptr != nullptr)
             {
@@ -1569,6 +2172,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                     ASTNode *pd = child->children[i].get();
                     FuncParamInfo pi;
                     pi.name = pd->children[0]->val;
+                    pi.type = pd->val2;
                     if (pd->children.size() >= 2)
                     {
                         pi.default_expr = pd->children[1].get();
@@ -1692,6 +2296,7 @@ RuntimeVal Interpreter::eval(ASTNode *node, Scope *scope, EvalFrame &frame)
                 ASTNode *pd = node->children[i].get();
                 FuncParamInfo pi;
                 pi.name = pd->children[0]->val;
+                pi.type = pd->val2;
                 if (pd->children.size() >= 2)
                 {
                     pi.default_expr = pd->children[1].get();
